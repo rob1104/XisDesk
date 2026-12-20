@@ -1,0 +1,36 @@
+# XisDesk — Entorno de desarrollo para infraestructura backend
+# Uso: docker compose -f infrastructure/compose/docker-compose.dev.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: xisdesk-postgres
+    environment:
+      POSTGRES_DB: xisdesk
+      POSTGRES_USER: xisdesk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-xisdesk_dev_change_me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - xisdesk_pgdata:/var/lib/postgresql/data
+      - ../../servers/identity/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U xisdesk -d xisdesk"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: xisdesk-redis
+    profiles: ["redis"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  xisdesk_pgdata:

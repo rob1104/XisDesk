@@ -4,6 +4,16 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.3.0-phase3] — 2026-12-19
+
+### Added
+- Mensajes tipados `SignalingMessage`, `ControlMessage`, `PeerRole` y `CandidateInfo` en `crates/protocol/src/messages.rs`.
+- Tickets efímeros firmados con Ed25519 (`SignedTicket`), `ReplayGuard` (ventana temporal + nonces únicos), `generate_nonce_hex` y helpers hex en `crates/security`.
+- Servidor `servers/identity` (Axum + Tokio): `GET /health`, `POST /v1/devices/register`, `GET /v1/devices/{device_id}`, `POST /v1/tokens/issue` (challenge-response Ed25519 + anti-replay) y migración PostgreSQL `001_init.sql`.
+- Servidor `servers/signaling` (Axum WebSocket): presencia en línea, `SessionRequest` → `IncomingSession` → `SessionAccept`/`SessionReject` → `SessionReady` con tickets efímeros de relay.
+- Servidor `servers/relay` (Relay ciego UDP): verificación de tickets firmados, bloqueo de replay, cuotas por sesión y reenvío de datagramas opacos cifrados E2E.
+- Infraestructura base: `infrastructure/compose/docker-compose.dev.yml` (PostgreSQL 16 + Redis 7 opcional) y `infrastructure/docker/Dockerfile.server` multi-stage.
+
 ## [0.2.0-phase2] — 2026-12-19
 
 ### Added

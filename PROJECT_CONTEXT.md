@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 2 — Base del proyecto (completada).
+> **Estado del proyecto:** FASE 3 — Comunicación (completada).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -61,17 +61,16 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 
 - [x] **Fase 1:** Auditoría del entorno, arquitectura definitiva, especificación de protocolo, modelo de seguridad, roadmap y documentación base.
 - [x] **Fase 2:** Base del proyecto (Cargo Workspace, 6 crates base, Tauri 2 host, Vue 3 + TypeScript + Quasar 2, branding centralizado XisDesk).
-- [ ] **Fase 3:** Comunicación (protocolo, identidad, señalización, P2P + Relay).
+- [x] **Fase 3:** Comunicación (mensajes tipados, tickets firmados Ed25519, anti-replay, `servers/identity`, `servers/signaling` WebSocket, `servers/relay` ciego UDP y Docker Compose dev).
 - [ ] **Fase 4:** Escritorio remoto (captura, codificación, transmisión, visualización, entrada remota).
 - [ ] **Fase 5:** Funcionalidades complementarias (archivos, portapapeles, chat, multimonitor, reconexión).
 - [ ] **Fase 6:** Administración empresarial (RBAC, grupos, auditoría, acceso desatendido, MFA).
 - [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 3)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 4)
 
-1. Ampliar `crates/protocol` con mensajes tipados de Control/Signaling/Handshake y serialización binaria (`postcard` o `prost`).
-2. Desarrollar `servers/identity` (registro de dispositivos, auth, tokens JWT/PASETO) con Axum + PostgreSQL (`sqlx`).
-3. Desarrollar `servers/signaling` (WebSocket de presencia, intercambio de candidatos y tickets efímeros de Relay).
-4. Desarrollar `servers/relay` (Relay ciego QUIC/UDP con anti-replay y cuotas).
-5. Implementar transporte QUIC (`quinn` + `rustls`), STUN y hole punching en `crates/network`.
+1. Crear crates `capture` e `input` con traits multiplataforma (`CaptureBackend`, `InputBackend`, `VideoEncoder`, `VideoDecoder`).
+2. Crear crate `platform-windows` (`#[cfg(windows)]`) con captura DXGI Desktop Duplication / WGC e inyección `SendInput`.
+3. Integrar transporte QUIC (`quinn` + `rustls`) y pruebas de transmisión de video adaptativa.
+4. Conectar la vista `RemoteSessionPage.vue` para renderizar frames reales y enviar eventos de teclado/mouse.

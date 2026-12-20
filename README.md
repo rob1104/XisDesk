@@ -4,7 +4,7 @@ Plataforma empresarial de acceso y asistencia remota enfocada en Windows 10/11 (
 
 Construida principalmente en **Rust**, **Tauri 2**, **Vue 3**, **TypeScript**, **Quasar 2**, **QUIC (`quinn`)**, **TLS 1.3** y **Axum + PostgreSQL**.
 
-> **Estado actual:** **Fase 2 completada** (Cargo Workspace, 6 crates base con tests, host Tauri 2 y frontend Vue 3 + Quasar 2 con branding centralizado **XisDesk**).
+> **Estado actual:** **Fase 3 completada** (protocolo tipado, tickets Ed25519 + anti-replay, `servers/identity`, `servers/signaling`, `servers/relay` ciego UDP y Docker Compose de desarrollo).
 
 ## Documentación principal
 

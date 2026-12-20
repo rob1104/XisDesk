@@ -1,0 +1,20 @@
+# Dockerfile multi-stage genérico para los servidores Rust de XisDesk
+# Uso: docker build --build-arg BIN=xisdesk-identity -f infrastructure/docker/Dockerfile.server .
+
+FROM rust:1.85-bookworm AS builder
+ARG BIN
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY servers ./servers
+RUN cargo build --release --bin "${BIN}"
+
+FROM debian:bookworm-slim
+ARG BIN
+ENV SERVER_BIN=${BIN}
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --no-create-home --uid 10001 xisdesk
+USER xisdesk
+WORKDIR /app
+COPY --from=builder /app/target/release/${BIN} /app/server
+CMD ["/app/server"]

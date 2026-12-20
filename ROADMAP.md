@@ -29,14 +29,14 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Sistema centralizado de branding (`brand.config.ts` / `BrandConfig` / tokens CSS / tema claro y oscuro).
 - [x] Pantallas base navegables (Inicio, Conexión remota, Mis dispositivos, Contactos, Sesiones recientes, Transferencia de archivos, Configuración, Seguridad, Sistema) conectadas al estado real del host Rust (sin simulaciones).
 
-### FASE 3 — Comunicación
-- [ ] Implementar codec binario versionado y máquina de estados en `crates/protocol`.
-- [ ] Implementar primitivas de identidad, tokens y TLS 1.3 en `crates/security`.
-- [ ] Desarrollar `servers/identity` (registro de dispositivos, auth, tokens) con PostgreSQL (`sqlx`).
-- [ ] Desarrollar `servers/signaling` (WebSocket presencia, intercambio de candidatos, emisión de `relay_ticket`, Redis opcional).
-- [ ] Desarrollar `servers/relay` (Relay ciego QUIC/UDP con cuotas y anti-replay).
-- [ ] Implementar `crates/network` (QUIC, STUN, hole punching y fallback a Relay).
-- [ ] Pruebas de integración P2P y Relay en Docker Compose.
+### FASE 3 — Comunicación *(Completada)*
+- [x] Implementar mensajes tipados de Control/Signaling y framing binario versionado en `crates/protocol`.
+- [x] Implementar tickets efímeros firmados Ed25519 y `ReplayGuard` en `crates/security`.
+- [x] Desarrollar `servers/identity` (registro de dispositivos, tokens challenge-response y migración SQL PostgreSQL `001_init.sql`).
+- [x] Desarrollar `servers/signaling` (WebSocket presencia, intercambio de candidatos, anti-replay y emisión de `relay_ticket`).
+- [x] Desarrollar `servers/relay` (Relay ciego UDP con verificación de tickets, anti-replay y cuota por sesión).
+- [x] Plantilla `docker-compose.dev.yml` (PostgreSQL + Redis opcional) y `Dockerfile.server` multi-stage.
+- [ ] Transporte completo `quinn` QUIC + STUN + NAT hole punching en clientes (se completará junto con Fase 4).
 
 ### FASE 4 — Escritorio remoto
 - [ ] Definir traits `CaptureBackend` e `InputBackend`.

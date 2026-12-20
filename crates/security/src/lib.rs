@@ -1,10 +1,17 @@
-//! Primitivas de identidad, verificación y hashing basadas en bibliotecas auditadas.
-//! No implementa criptografía propia.
+//! Primitivas de identidad, tickets efímeros firmados, protección anti-replay y hashing.
+//! Utiliza únicamente bibliotecas auditadas (`ed25519-dalek`, `sha2`, `rand`, `zeroize`).
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 pub type Result<T> = std::result::Result<T, SecurityError>;
@@ -17,11 +24,23 @@ pub enum SecurityError {
     #[error("clave pública inválida")]
     InvalidPublicKey,
 
-    #[error("nonce con longitud inválida: {0}")]
-    InvalidNonceLength(usize),
+    #[error("valor hexadecimal inválido: {0}")]
+    InvalidHex(String),
+
+    #[error("ticket expirado")]
+    TicketExpired,
+
+    #[error("nonce reutilizado (posible ataque de replay)")]
+    ReplayDetected,
+
+    #[error("timestamp fuera de la ventana permitida")]
+    TimestampOutOfWindow,
+
+    #[error("error de serialización del ticket: {0}")]
+    Serialization(#[from] serde_json::Error),
 }
 
-/// Par de claves Ed25519 persistente de un dispositivo XisDesk.
+/// Par de claves Ed25519 persistente de un dispositivo o servidor XisDesk.
 pub struct DeviceKeypair {
     signing_key: SigningKey,
 }
@@ -44,8 +63,16 @@ impl DeviceKeypair {
         self.signing_key.verifying_key().to_bytes()
     }
 
+    pub fn public_key_hex(&self) -> String {
+        hex_encode(&self.public_key_bytes())
+    }
+
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing_key.sign(message).to_bytes()
+    }
+
+    pub fn sign_hex(&self, message: &[u8]) -> String {
+        hex_encode(&self.sign(message))
     }
 
     pub fn verify(public_key: &[u8; 32], message: &[u8], signature_bytes: &[u8; 64]) -> Result<()> {
@@ -56,19 +83,151 @@ impl DeviceKeypair {
             .verify(message, &signature)
             .map_err(|_| SecurityError::InvalidSignature)
     }
+
+    pub fn verify_hex(public_key_hex: &str, message: &[u8], signature_hex: &str) -> Result<()> {
+        let pk_vec = hex_decode(public_key_hex)?;
+        let sig_vec = hex_decode(signature_hex)?;
+        let pk: [u8; 32] = pk_vec
+            .try_into()
+            .map_err(|_| SecurityError::InvalidPublicKey)?;
+        let sig: [u8; 64] = sig_vec
+            .try_into()
+            .map_err(|_| SecurityError::InvalidSignature)?;
+        Self::verify(&pk, message, &sig)
+    }
+}
+
+/// Genera un nonce criptográfico de 32 bytes codificado en hexadecimal.
+pub fn generate_nonce_hex() -> String {
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    hex_encode(&nonce)
+}
+
+/// Codifica bytes a hexadecimal en minúsculas.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Decodifica una cadena hexadecimal.
+pub fn hex_decode(input: &str) -> Result<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return Err(SecurityError::InvalidHex("longitud impar".to_string()));
+    }
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let bytes = input.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let pair_str = std::str::from_utf8(pair)
+            .map_err(|_| SecurityError::InvalidHex("bytes no UTF-8".to_string()))?;
+        let val = u8::from_str_radix(pair_str, 16)
+            .map_err(|_| SecurityError::InvalidHex(format!("par inválido '{pair_str}'")))?;
+        out.push(val);
+    }
+    Ok(out)
 }
 
 /// Calcula el hash SHA-256 en hexadecimal (p. ej. para integridad de archivos).
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
+    hex_encode(&hasher.finalize())
+}
+
+/// Payload de un ticket efímero de sesión/relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketClaims {
+    pub session_id: Uuid,
+    pub device_id: String,
+    pub role: String,
+    pub nonce_hex: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+/// Ticket firmado con Ed25519 por `servers/identity` o `servers/signaling`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedTicket {
+    pub claims: TicketClaims,
+    pub signature_hex: String,
+}
+
+impl SignedTicket {
+    pub fn issue(
+        signer: &DeviceKeypair,
+        session_id: Uuid,
+        device_id: String,
+        role: String,
+        ttl_secs: i64,
+    ) -> Result<Self> {
+        let now = Utc::now().timestamp();
+        let claims = TicketClaims {
+            session_id,
+            device_id,
+            role,
+            nonce_hex: generate_nonce_hex(),
+            issued_at: now,
+            expires_at: now + ttl_secs,
+        };
+        let payload = serde_json::to_vec(&claims)?;
+        let signature_hex = signer.sign_hex(&payload);
+        Ok(Self {
+            claims,
+            signature_hex,
+        })
     }
-    hex
+
+    pub fn verify(&self, issuer_pubkey_hex: &str, now_unix: i64) -> Result<()> {
+        if now_unix > self.claims.expires_at {
+            return Err(SecurityError::TicketExpired);
+        }
+        let payload = serde_json::to_vec(&self.claims)?;
+        DeviceKeypair::verify_hex(issuer_pubkey_hex, &payload, &self.signature_hex)
+    }
+
+    pub fn to_compact_string(&self) -> Result<String> {
+        let raw = serde_json::to_vec(self)?;
+        Ok(hex_encode(&raw))
+    }
+
+    pub fn from_compact_string(encoded: &str) -> Result<Self> {
+        let raw = hex_decode(encoded)?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
+/// Protección anti-replay en memoria basada en ventana temporal y nonces vistos.
+#[derive(Debug, Default)]
+pub struct ReplayGuard {
+    seen: HashMap<String, i64>,
+    max_skew_secs: i64,
+}
+
+impl ReplayGuard {
+    pub fn new(max_skew_secs: i64) -> Self {
+        Self {
+            seen: HashMap::new(),
+            max_skew_secs,
+        }
+    }
+
+    /// Valida timestamp y unicidad del nonce, limpiando entradas expiradas.
+    pub fn check_and_record(&mut self, nonce: &str, timestamp_unix: i64, now: i64) -> Result<()> {
+        let cutoff = now - self.max_skew_secs;
+        self.seen.retain(|_, ts| *ts >= cutoff);
+
+        if (now - timestamp_unix).abs() > self.max_skew_secs {
+            return Err(SecurityError::TimestampOutOfWindow);
+        }
+        if self.seen.contains_key(nonce) {
+            return Err(SecurityError::ReplayDetected);
+        }
+        self.seen.insert(nonce.to_string(), timestamp_unix);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -93,5 +252,42 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn signed_ticket_roundtrip_and_expiry() -> Result<()> {
+        let issuer = DeviceKeypair::generate();
+        let ticket = SignedTicket::issue(
+            &issuer,
+            Uuid::now_v7(),
+            "482910374".to_string(),
+            "controller".to_string(),
+            60,
+        )?;
+        let compact = ticket.to_compact_string()?;
+        let parsed = SignedTicket::from_compact_string(&compact)?;
+        let now = Utc::now().timestamp();
+        parsed.verify(&issuer.public_key_hex(), now)?;
+        assert!(matches!(
+            parsed.verify(&issuer.public_key_hex(), now + 120),
+            Err(SecurityError::TicketExpired)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_guard_blocks_duplicate_and_stale_nonce() -> Result<()> {
+        let mut guard = ReplayGuard::new(60);
+        let now = 1_700_000_000;
+        guard.check_and_record("nonce-1", now, now)?;
+        assert!(matches!(
+            guard.check_and_record("nonce-1", now, now),
+            Err(SecurityError::ReplayDetected)
+        ));
+        assert!(matches!(
+            guard.check_and_record("nonce-2", now - 120, now),
+            Err(SecurityError::TimestampOutOfWindow)
+        ));
+        Ok(())
     }
 }

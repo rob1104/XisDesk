@@ -7,6 +7,9 @@ members = [
     "crates/network",
     "crates/device",
     "crates/session",
+    "servers/identity",
+    "servers/signaling",
+    "servers/relay",
 ]
 # apps/desktop/src-tauri requiere WebView2 (Windows) o webkit2gtk-4.1/gtk3 (Linux).
 # Se excluye del build por defecto en headless Linux y se compila con Tauri CLI.
@@ -15,12 +18,19 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+# Async / HTTP / WebSocket
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -42,7 +52,9 @@ ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
 # Internal crates
 xisdesk-core = { path = "crates/core" }
 xisdesk-protocol = { path = "crates/protocol" }
+xisdesk-security = { path = "crates/security" }
 xisdesk-network = { path = "crates/network" }
+xisdesk-device = { path = "crates/device" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

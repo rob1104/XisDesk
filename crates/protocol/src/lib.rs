@@ -2,6 +2,10 @@
 //!
 //! Implementa el framing de 12 bytes documentado en `docs/PROTOCOL.md`.
 
+pub mod messages;
+
+pub use messages::{CandidateInfo, ControlMessage, PeerRole, SignalingMessage};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
