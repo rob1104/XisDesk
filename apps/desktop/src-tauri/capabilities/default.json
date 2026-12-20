@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permisos mínimos por defecto para la ventana principal de XisDesk",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

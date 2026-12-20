@@ -4,6 +4,21 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.2.0-phase2] — 2026-12-19
+
+### Added
+- Cargo Workspace raíz (`Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`) con lints estrictos (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`).
+- 6 crates base con errores tipados (`thiserror`) y 13 pruebas unitarias pasando:
+  - `xisdesk-core` (`BrandConfig`, `AppConfig`, `SystemInfo`, `CoreError`).
+  - `xisdesk-protocol` (framing binario v1.0 de 12 bytes, `ChannelId`, encode/decode y validaciones).
+  - `xisdesk-security` (`DeviceKeypair` Ed25519 y `sha256_hex` usando bibliotecas auditadas).
+  - `xisdesk-network` (`TransportKind`, `NetworkCandidate`, `TransportConfig` con ALPN `xisdesk/1`).
+  - `xisdesk-device` (`DeviceIdentity` aleatorio persistente de 9 dígitos sin hardware sensible y normalizador).
+  - `xisdesk-session` (máquina de estados de sesión y validación de transiciones).
+- Host de escritorio Tauri 2 en `apps/desktop/src-tauri` con comandos IPC reales (`get_brand_config`, `get_device_info`, `get_system_info`, `get_service_endpoints`, `validate_remote_id`).
+- Frontend Vue 3 + TypeScript + Vite + Quasar 2 + Pinia + Vue Router en `frontend/` con branding centralizado `XisDesk`, tema claro/oscuro/sistema y las 9 pantallas principales navegables sin datos simulados.
+- Plantilla de configuración por entorno en `infrastructure/config/.env.example`.
+
 ## [0.1.0-phase1] — 2026-12-19
 
 ### Added

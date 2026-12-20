@@ -22,12 +22,12 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Modelo de seguridad y política de acceso desatendido (`SECURITY.md`).
 - [x] Documentación base (`PROJECT_CONTEXT.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `CHANGELOG.md`).
 
-### FASE 2 — Base del proyecto
-- [ ] Inicializar repositorio Git y workspace Cargo (`Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`).
-- [ ] Crear crates base: `core`, `protocol`, `security`, `network`, `device`, `session` con manejo de errores tipado (`thiserror`).
-- [ ] Configurar `frontend/` (Vue 3 + TypeScript + Quasar 2 + Pinia) y `apps/desktop/` (Tauri 2).
-- [ ] Sistema centralizado de branding (`brand` / tokens CSS / tema claro y oscuro).
-- [ ] Pantallas base navegables (Inicio, Conexión remota, Mis dispositivos, Contactos, Sesiones recientes, Transferencia de archivos, Configuración, Seguridad, Sistema) conectadas al estado real del host Rust (sin simulaciones).
+### FASE 2 — Base del proyecto *(Completada)*
+- [x] Inicializar repositorio Git y workspace Cargo (`Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`).
+- [x] Crear crates base: `core`, `protocol`, `security`, `network`, `device`, `session` con manejo de errores tipado (`thiserror`).
+- [x] Configurar `frontend/` (Vue 3 + TypeScript + Quasar 2 + Pinia) y `apps/desktop/` (Tauri 2).
+- [x] Sistema centralizado de branding (`brand.config.ts` / `BrandConfig` / tokens CSS / tema claro y oscuro).
+- [x] Pantallas base navegables (Inicio, Conexión remota, Mis dispositivos, Contactos, Sesiones recientes, Transferencia de archivos, Configuración, Seguridad, Sistema) conectadas al estado real del host Rust (sin simulaciones).
 
 ### FASE 3 — Comunicación
 - [ ] Implementar codec binario versionado y máquina de estados en `crates/protocol`.

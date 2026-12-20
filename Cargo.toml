@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/protocol",
+    "crates/security",
+    "crates/network",
+    "crates/device",
+    "crates/session",
+]
+# apps/desktop/src-tauri requiere WebView2 (Windows) o webkit2gtk-4.1/gtk3 (Linux).
+# Se excluye del build por defecto en headless Linux y se compila con Tauri CLI.
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Error handling
+thiserror = "2"
+
+# Identifiers & Time
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Randomness & Crypto (primitivas auditadas)
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+
+# Internal crates
+xisdesk-core = { path = "crates/core" }
+xisdesk-protocol = { path = "crates/protocol" }
+xisdesk-network = { path = "crates/network" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "warn"

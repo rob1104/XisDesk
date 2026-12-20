@@ -1,0 +1,32 @@
+:root {
+  --brand-primary: #2563eb;
+  --brand-secondary: #0f172a;
+  --brand-accent: #06b6d4;
+  --brand-dark-surface: #0b1120;
+  --brand-light-surface: #f8fafc;
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+}
+
+body.body--dark {
+  background-color: var(--brand-dark-surface);
+  color: #e2e8f0;
+}
+
+body.body--light {
+  background-color: var(--brand-light-surface);
+  color: #0f172a;
+}
+
+.mono-id {
+  font-family: var(--font-mono);
+  letter-spacing: 0.08em;
+}

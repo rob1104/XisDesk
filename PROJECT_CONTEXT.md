@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 1 — Arquitectura, auditoría y base documental (completada).
+> **Estado del proyecto:** FASE 2 — Base del proyecto (completada).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -60,7 +60,7 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 ## 5. Estado Actual por Fases
 
 - [x] **Fase 1:** Auditoría del entorno, arquitectura definitiva, especificación de protocolo, modelo de seguridad, roadmap y documentación base.
-- [ ] **Fase 2:** Base del proyecto (Cargo Workspace, Tauri 2, Vue 3 + Quasar 2, branding centralizado).
+- [x] **Fase 2:** Base del proyecto (Cargo Workspace, 6 crates base, Tauri 2 host, Vue 3 + TypeScript + Quasar 2, branding centralizado XisDesk).
 - [ ] **Fase 3:** Comunicación (protocolo, identidad, señalización, P2P + Relay).
 - [ ] **Fase 4:** Escritorio remoto (captura, codificación, transmisión, visualización, entrada remota).
 - [ ] **Fase 5:** Funcionalidades complementarias (archivos, portapapeles, chat, multimonitor, reconexión).
@@ -68,10 +68,10 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 2)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 3)
 
-1. Inicializar `git init` dentro de `/home/antigravity/remote-platform`.
-2. Crear `Cargo.toml` raíz (workspace) con `rustfmt.toml`, `clippy.toml` y `deny.toml`.
-3. Crear crates base (`core`, `protocol`, `security`, `network`, `device`, `session`) con errores tipados y tests iniciales.
-4. Configurar `frontend/` (Vite + Vue 3 + TypeScript + Quasar 2) y sistema centralizado de marca/tema claro-oscuro.
-5. Instalar dependencias de sistema/tooling necesarias (`cargo-audit`, `cargo-deny`, y en caso de compilar UI local, `webkit2gtk-4.1` / `gtk+-3.0` + `cargo-tauri`).
+1. Ampliar `crates/protocol` con mensajes tipados de Control/Signaling/Handshake y serialización binaria (`postcard` o `prost`).
+2. Desarrollar `servers/identity` (registro de dispositivos, auth, tokens JWT/PASETO) con Axum + PostgreSQL (`sqlx`).
+3. Desarrollar `servers/signaling` (WebSocket de presencia, intercambio de candidatos y tickets efímeros de Relay).
+4. Desarrollar `servers/relay` (Relay ciego QUIC/UDP con anti-replay y cuotas).
+5. Implementar transporte QUIC (`quinn` + `rustls`), STUN y hole punching en `crates/network`.
