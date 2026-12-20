@@ -298,7 +298,7 @@ async function submitServerConnect(): Promise<void> {
             outlined
             dense
             label="IP o dominio"
-            placeholder="192.168.1.50"
+            placeholder="xis.myftp.biz"
             @keyup.enter="submitServerConnect"
           />
           <q-banner v-if="serverError" dense rounded class="bg-negative text-white">
@@ -333,8 +333,8 @@ async function submitServerConnect(): Promise<void> {
   min-height: calc(100vh - 45px);
 }
 .tab-pill-active {
-  background: rgba(37, 99, 235, 0.16);
-  color: #60a5fa;
+  background: rgba(22, 163, 74, 0.18);
+  color: #4ade80;
   border-radius: 6px;
 }
 </style>

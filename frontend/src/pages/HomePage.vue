@@ -724,6 +724,6 @@ async function handleReject(): Promise<void> {
 }
 .device-banner {
   height: 92px;
-  background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 55%, #65a30d 100%);
+  background: linear-gradient(135deg, #14532d 0%, #16a34a 55%, #2563eb 100%);
 }
 </style>

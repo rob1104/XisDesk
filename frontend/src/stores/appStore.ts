@@ -42,7 +42,7 @@ export const useAppStore = defineStore('app', () => {
   const initError = ref<string | null>(null)
   const themeMode = ref<ThemeMode>(DEFAULT_BRAND.default_theme)
 
-  const serverHost = ref<string>(localStorage.getItem(LS_SERVER_HOST) ?? '127.0.0.1')
+  const serverHost = ref<string>(localStorage.getItem(LS_SERVER_HOST) ?? 'xis.myftp.biz')
   const onlineConnected = ref(false)
 
   const accountToken = ref<string | null>(localStorage.getItem(LS_ACCOUNT_TOKEN))

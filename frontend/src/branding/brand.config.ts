@@ -1,3 +1,5 @@
+import { setCssVar } from 'quasar'
+
 export type ThemeMode = 'light' | 'dark' | 'system'
 
 export interface BrandConfig {
@@ -17,12 +19,12 @@ export interface BrandConfig {
 export const DEFAULT_BRAND: BrandConfig = {
   product_name: 'XisDesk',
   vendor_name: 'XisDesk',
-  version: '0.2.0',
+  version: '0.8.0',
   app_id: 'com.xisdesk.desktop',
   tagline: 'Acceso y asistencia remota empresarial',
-  primary_color: '#2563EB',
+  primary_color: '#16A34A',
   secondary_color: '#0F172A',
-  accent_color: '#06B6D4',
+  accent_color: '#2563EB',
   dark_surface: '#0B1120',
   light_surface: '#F8FAFC',
   default_theme: 'dark',
@@ -35,5 +37,7 @@ export function applyBrandCssVariables(brand: BrandConfig): void {
   root.style.setProperty('--brand-accent', brand.accent_color)
   root.style.setProperty('--brand-dark-surface', brand.dark_surface)
   root.style.setProperty('--brand-light-surface', brand.light_surface)
+  setCssVar('primary', brand.primary_color)
+  setCssVar('accent', brand.accent_color)
   document.title = brand.product_name
 }

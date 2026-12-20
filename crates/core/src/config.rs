@@ -38,10 +38,10 @@ pub struct ServiceEndpoints {
 impl Default for ServiceEndpoints {
     fn default() -> Self {
         Self {
-            identity_url: "https://identity.xisdesk.local:8443".to_string(),
-            signaling_url: "wss://signaling.xisdesk.local:8444/ws".to_string(),
-            relay_addr: "relay.xisdesk.local:4433".to_string(),
-            api_url: "https://api.xisdesk.local:8445".to_string(),
+            identity_url: "http://xis.myftp.biz:8443".to_string(),
+            signaling_url: "ws://xis.myftp.biz:8444/ws".to_string(),
+            relay_addr: "xis.myftp.biz:4433".to_string(),
+            api_url: "http://xis.myftp.biz:8445".to_string(),
         }
     }
 }
