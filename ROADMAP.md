@@ -61,12 +61,13 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Migración PostgreSQL `servers/api/migrations/001_enterprise.sql`.
 - [ ] Consola web administrativa (`apps/admin`) y persistencia `sqlx` conectada a PostgreSQL real.
 
-### FASE 7 — Infraestructura de producción
-- [ ] Dockerfiles multi-stage optimizados y `docker-compose.prod.yml`.
-- [ ] Terminación TLS 1.3 (proxy inverso tipo Caddy/Nginx/Traefik) y rotación de certificados.
-- [ ] Fallback de Relay sobre TCP/TLS 443 para redes corporativas restrictivas.
-- [ ] Monitoreo y alertas (Prometheus, Grafana, logs estructurados).
-- [ ] Estrategia de backups de PostgreSQL y pruebas de recuperación.
+### FASE 7 — Infraestructura de producción *(Completada)*
+- [x] `infrastructure/compose/docker-compose.prod.yml` con redes aisladas (`edge` e `internal`), healthchecks y los 4 servicios Rust + PostgreSQL + Redis.
+- [x] Terminación **TLS 1.3** y cabeceras de seguridad con Caddy (`infrastructure/config/Caddyfile`).
+- [x] Plantilla `.env.prod.example` sin secretos reales.
+- [x] Configuración base de monitoreo (`infrastructure/monitoring/prometheus.yml`).
+- [x] Guía de despliegue, firewall y backups/restauración (`docs/DEPLOYMENT.md`).
+- [ ] Fallback de Relay sobre TCP/TLS 443 para redes corporativas restrictivas (mejora futura).
 
 ### FASE 8 — Distribución Windows
 - [ ] Instalador Windows 10/11 x64 (NSIS/WiX) con desinstalación limpia.

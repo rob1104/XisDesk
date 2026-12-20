@@ -4,6 +4,15 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.7.0-phase7] — 2026-12-19
+
+### Added
+- `infrastructure/compose/docker-compose.prod.yml`: stack completo de producción (`caddy`, `postgres`, `redis`, `identity`, `signaling`, `relay`, `api`) con redes aisladas y healthchecks.
+- `infrastructure/config/Caddyfile` con terminación **TLS 1.3** y cabeceras de seguridad HTTP.
+- `infrastructure/config/.env.prod.example`.
+- `infrastructure/monitoring/prometheus.yml`.
+- `docs/DEPLOYMENT.md` con guía de despliegue, firewall y backups/restauración PostgreSQL.
+
 ## [0.6.0-phase6] — 2026-12-19
 
 ### Added

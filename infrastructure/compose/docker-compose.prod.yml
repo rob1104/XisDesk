@@ -1,0 +1,146 @@
+# XisDesk — Stack de Producción (Linux + Docker Compose)
+# Uso:
+#   cp infrastructure/config/.env.prod.example .env.prod
+#   # editar .env.prod con dominio y secretos reales
+#   docker compose -f infrastructure/compose/docker-compose.prod.yml --env-file .env.prod up -d --build
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: xisdesk-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      XISDESK_DOMAIN: ${XISDESK_DOMAIN:?definir XISDESK_DOMAIN en .env.prod}
+    volumes:
+      - ../config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+    depends_on:
+      - identity
+      - signaling
+      - api
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: xisdesk-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-xisdesk}
+      POSTGRES_USER: ${POSTGRES_USER:-xisdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?definir POSTGRES_PASSWORD en .env.prod}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ../../servers/identity/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+      - ../../servers/api/migrations/001_enterprise.sql:/docker-entrypoint-initdb.d/002_enterprise.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-xisdesk} -d ${POSTGRES_DB:-xisdesk}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+    container_name: xisdesk-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?definir REDIS_PASSWORD en .env.prod}"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  identity:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-identity
+    container_name: xisdesk-identity
+    restart: unless-stopped
+    environment:
+      XISDESK_IDENTITY_BIND: 0.0.0.0:8443
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+
+  signaling:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-signaling
+    container_name: xisdesk-signaling
+    restart: unless-stopped
+    environment:
+      XISDESK_SIGNALING_BIND: 0.0.0.0:8444
+      XISDESK_RELAY_ADDR: relay.${XISDESK_DOMAIN}:4433
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+
+  relay:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-relay
+    container_name: xisdesk-relay
+    restart: unless-stopped
+    ports:
+      - "4433:4433/udp"
+    environment:
+      XISDESK_RELAY_BIND: 0.0.0.0:4433
+      XISDESK_SIGNALING_PUBKEY_HEX: ${XISDESK_SIGNALING_PUBKEY_HEX:?definir clave publica de signaling}
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      - edge
+
+  api:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-api
+    container_name: xisdesk-api
+    restart: unless-stopped
+    environment:
+      XISDESK_API_BIND: 0.0.0.0:8445
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pg_data:
+  redis_data:

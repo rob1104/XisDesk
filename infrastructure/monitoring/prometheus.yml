@@ -1,0 +1,23 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "xisdesk-identity"
+    metrics_path: /health
+    static_configs:
+      - targets: ["identity:8443"]
+
+  - job_name: "xisdesk-signaling"
+    metrics_path: /health
+    static_configs:
+      - targets: ["signaling:8444"]
+
+  - job_name: "xisdesk-api"
+    metrics_path: /health
+    static_configs:
+      - targets: ["api:8445"]

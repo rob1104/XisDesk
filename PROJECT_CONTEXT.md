@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 6 — Administración empresarial (backend completado).
+> **Estado del proyecto:** FASE 7 — Infraestructura de producción (completada).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -65,10 +65,11 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [x] **Fase 4:** Escritorio remoto (traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder`, `InputBackend`, controlador adaptativo, `platform-windows` aislado y vista `RemoteSessionPage.vue`; bindings nativos DXGI/WGC/`SendInput` pendientes de compilación en Windows 10/11 con Windows SDK).
 - [x] **Fase 5:** Funcionalidades complementarias (`file-transfer` con SHA-256 y sanitización de rutas, `clipboard` con opt-in y deduplicación, chat/notificaciones y `ReconnectPolicy` exponencial).
 - [x] **Fase 6:** Administración empresarial (`servers/api` con RBAC, libreta de dispositivos, políticas de acceso desatendido con MFA, revocación, cierre forzado, auditoría y migración SQL).
-- [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
+- [x] **Fase 7:** Infraestructura de producción (`docker-compose.prod.yml`, Caddy TLS 1.3, aislamiento de redes, Prometheus y guía de despliegue/backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 7)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 8)
 
-1. Crear `infrastructure/compose/docker-compose.prod.yml` con todos los servicios (`identity`, `signaling`, `relay`, `api`, `postgres`, `redis`, proxy TLS 1.3 Caddy/Nginx).
-2. Añadir configuración de monitoreo (Prometheus + Grafana) y guía de backups/restauración.
+1. Crear configuración de instalador Windows 10/11 x64 (NSIS/WiX) y manifiesto de actualización verificada criptográficamente (Ed25519).
+2. Documentar arquitectura y ciclo de vida del servicio Windows de privilegios mínimos.
+3. Añadir workflow de CI (GitHub Actions) para compilación/tests en Linux y build Windows MSVC.

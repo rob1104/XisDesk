@@ -1,0 +1,35 @@
+# Caddyfile — Terminación TLS 1.3 para los servicios HTTP/WSS de XisDesk
+
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+}
+
+identity.{$XISDESK_DOMAIN} {
+    tls {
+        protocols tls1.3
+    }
+    import security_headers
+    reverse_proxy identity:8443
+}
+
+signaling.{$XISDESK_DOMAIN} {
+    tls {
+        protocols tls1.3
+    }
+    import security_headers
+    reverse_proxy signaling:8444
+}
+
+api.{$XISDESK_DOMAIN} {
+    tls {
+        protocols tls1.3
+    }
+    import security_headers
+    reverse_proxy api:8445
+}
