@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./frontend/src/assets/xislogo.png" alt="XisDesk Logo" width="128" />
+</p>
+
 # XisDesk
 
 Plataforma empresarial de acceso y asistencia remota enfocada en Windows 10/11 (x64) con infraestructura privada sobre Linux.

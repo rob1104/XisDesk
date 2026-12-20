@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRoute } from 'vue-router'
 import { useAppStore } from '../stores/appStore'
+import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
 const route = useRoute()
@@ -62,9 +63,7 @@ const pageTitle = computed(() => String(route.meta.title ?? store.brand.product_
       :class="$q.dark.isActive ? 'bg-grey-10' : 'bg-grey-1'"
     >
       <div class="q-pa-md flex items-center q-gutter-sm">
-        <q-avatar rounded size="36px" :style="{ backgroundColor: store.brand.primary_color }" text-color="white">
-          <q-icon name="hub" size="22px" />
-        </q-avatar>
+        <img :src="xisLogo" alt="XisDesk" width="38" height="38" style="object-fit: contain" />
         <div>
           <div class="text-subtitle1 text-weight-bold leading-tight">{{ store.brand.product_name }}</div>
           <div class="text-caption text-grey">v{{ store.brand.version }}</div>
