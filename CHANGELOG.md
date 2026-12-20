@@ -8,6 +8,7 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 - Clientes reales en `xisdesk-network`: `IdentityClient` (HTTP/TLS via `reqwest`), `SignalingClient` (WebSocket via `tokio-tungstenite`) y `RelayClient` (UDP blind relay).
 - Prueba de integración real extremo a extremo `servers/signaling/tests/e2e_session.rs` (`Identity` + `Signaling` + `Relay` ciego UDP intercambiando payloads en ambas direcciones).
 - Comando IPC `register_device_online` en `apps/desktop/src-tauri` y botón real **Registrar** en `frontend/src/pages/HomePage.vue`.
+- Backends nativos Win32 (`#[cfg(windows)]` con `windows` 0.58) en `crates/platform-windows`: `win_input.rs` (`SendInput` real para mouse, rueda, teclado y atajos) y `win_capture.rs` (`EnumDisplayMonitors` + captura BGRA8 `BitBlt` inicial).
 
 ## [0.8.0-phase8] — 2026-12-19
 

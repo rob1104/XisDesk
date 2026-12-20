@@ -1,0 +1,178 @@
+use std::mem::size_of;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
+};
+use xisdesk_capture::{CaptureBackend, CaptureError, MonitorInfo, PixelFormat, RawFrame};
+
+/// Captura de pantalla nativa para Windows 10/11 (MVP con `EnumDisplayMonitors` + `BitBlt` BGRA8).
+/// La aceleración GPU por DXGI Desktop Duplication se agregará sobre este mismo trait.
+#[derive(Debug, Default)]
+pub struct WindowsDxgiCapture {
+    selected_monitor: u32,
+}
+
+impl WindowsDxgiCapture {
+    pub fn new() -> Self {
+        Self {
+            selected_monitor: 0,
+        }
+    }
+
+    pub fn is_supported() -> bool {
+        true
+    }
+
+    pub fn selected_monitor(&self) -> u32 {
+        self.selected_monitor
+    }
+}
+
+struct EnumContext {
+    monitors: Vec<MonitorInfo>,
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumContext);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+
+    if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
+        let rc = info.monitorInfo.rcMonitor;
+        let width = (rc.right - rc.left).max(0) as u32;
+        let height = (rc.bottom - rc.top).max(0) as u32;
+        let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+        let raw_name = &info.szDevice;
+        let name_end = raw_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(raw_name.len());
+        let name = String::from_utf16_lossy(&raw_name[..name_end]);
+
+        ctx.monitors.push(MonitorInfo {
+            id: ctx.monitors.len() as u32,
+            name,
+            width,
+            height,
+            offset_x: rc.left,
+            offset_y: rc.top,
+            is_primary,
+            refresh_rate_hz: 60,
+        });
+    }
+
+    BOOL(1)
+}
+
+impl CaptureBackend for WindowsDxgiCapture {
+    fn list_monitors(&self) -> xisdesk_capture::Result<Vec<MonitorInfo>> {
+        let mut ctx = EnumContext {
+            monitors: Vec::new(),
+        };
+        let ptr = (&mut ctx as *mut EnumContext) as isize;
+        unsafe {
+            let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_monitor_proc), LPARAM(ptr));
+        }
+        Ok(ctx.monitors)
+    }
+
+    fn select_monitor(&mut self, monitor_id: u32) -> xisdesk_capture::Result<()> {
+        let monitors = self.list_monitors()?;
+        if monitors.iter().any(|m| m.id == monitor_id) {
+            self.selected_monitor = monitor_id;
+            Ok(())
+        } else {
+            Err(CaptureError::MonitorNotFound(monitor_id))
+        }
+    }
+
+    fn capture_frame(&mut self) -> xisdesk_capture::Result<RawFrame> {
+        let monitors = self.list_monitors()?;
+        let monitor = monitors
+            .into_iter()
+            .find(|m| m.id == self.selected_monitor)
+            .ok_or(CaptureError::MonitorNotFound(self.selected_monitor))?;
+
+        let width = monitor.width as i32;
+        let height = monitor.height as i32;
+        let stride = (monitor.width as usize) * 4;
+        let mut data = vec![0u8; stride * (monitor.height as usize)];
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            let old_obj = SelectObject(mem_dc, bitmap);
+
+            let blt_res = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                screen_dc,
+                monitor.offset_x,
+                monitor.offset_y,
+                SRCCOPY,
+            );
+
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let lines = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                monitor.height,
+                Some(data.as_mut_ptr().cast()),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+
+            if blt_res.is_err() || lines == 0 {
+                return Err(CaptureError::Codec(
+                    "falló la captura de pantalla Win32 BitBlt/GetDIBits".to_string(),
+                ));
+            }
+        }
+
+        let timestamp_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+
+        Ok(RawFrame {
+            monitor_id: monitor.id,
+            width: monitor.width,
+            height: monitor.height,
+            stride,
+            format: PixelFormat::Bgra8,
+            timestamp_us,
+            data,
+        })
+    }
+}

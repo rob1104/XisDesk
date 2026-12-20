@@ -1,82 +1,37 @@
 //! Backends nativos de Windows 10/11 (x64) para XisDesk.
 //!
-//! - Captura principal: **DXGI Desktop Duplication API** (fallback planificado: Windows Graphics Capture).
-//! - Entrada remota: **`SendInput`** (API oficial documentada de Windows).
-//! - En compilaciones no-Windows, los backends devuelven `UnsupportedPlatform("windows")`
-//!   para permitir compilar y probar el resto del workspace en Linux.
+//! - Entrada remota (`#[cfg(windows)]`): **`SendInput`** (API oficial documentada de Windows).
+//! - Captura inicial MVP (`#[cfg(windows)]`): enumeración real de monitores (`EnumDisplayMonitors`)
+//!   y captura BGRA8 (`BitBlt`), dejando aislada la ruta para acelerar con **DXGI Desktop Duplication**
+//!   y **Windows Graphics Capture** en pruebas nativas sobre Windows 11.
+//! - En compilaciones no-Windows, se expone `non_windows` sin código `unsafe`, devolviendo
+//!   `UnsupportedPlatform` para mantener compilación y tests en Linux.
 
-use xisdesk_capture::{CaptureBackend, CaptureError, MonitorInfo, RawFrame};
-use xisdesk_input::{InputBackend, InputError, InputEvent};
+#![cfg_attr(windows, allow(unsafe_code))]
 
-/// Backend de captura basado en DXGI Desktop Duplication API.
-#[derive(Debug, Default)]
-pub struct WindowsDxgiCapture {
-    selected_monitor: u32,
-}
+#[cfg(not(windows))]
+mod non_windows;
+#[cfg(not(windows))]
+pub use non_windows::{WindowsDxgiCapture, WindowsSendInput};
 
-impl WindowsDxgiCapture {
-    pub fn new() -> Self {
-        Self {
-            selected_monitor: 0,
-        }
-    }
-
-    pub fn is_supported() -> bool {
-        cfg!(windows)
-    }
-
-    pub fn selected_monitor(&self) -> u32 {
-        self.selected_monitor
-    }
-}
-
-impl CaptureBackend for WindowsDxgiCapture {
-    fn list_monitors(&self) -> xisdesk_capture::Result<Vec<MonitorInfo>> {
-        Err(CaptureError::UnsupportedPlatform(
-            "la enumeración DXGI requiere Windows 10/11 con Windows SDK",
-        ))
-    }
-
-    fn select_monitor(&mut self, monitor_id: u32) -> xisdesk_capture::Result<()> {
-        self.selected_monitor = monitor_id;
-        Ok(())
-    }
-
-    fn capture_frame(&mut self) -> xisdesk_capture::Result<RawFrame> {
-        Err(CaptureError::UnsupportedPlatform(
-            "la captura DXGI requiere Windows 10/11 con Windows SDK",
-        ))
-    }
-}
-
-/// Backend de entrada remota basado en `SendInput` de Windows.
-#[derive(Debug, Default)]
-pub struct WindowsSendInput;
-
-impl WindowsSendInput {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn is_supported() -> bool {
-        cfg!(windows)
-    }
-}
-
-impl InputBackend for WindowsSendInput {
-    fn inject(&mut self, _event: &InputEvent) -> xisdesk_input::Result<()> {
-        Err(InputError::UnsupportedPlatform(
-            "la inyección SendInput requiere Windows 10/11 con Windows SDK",
-        ))
-    }
-}
+#[cfg(windows)]
+mod win_capture;
+#[cfg(windows)]
+mod win_input;
+#[cfg(windows)]
+pub use win_capture::WindowsDxgiCapture;
+#[cfg(windows)]
+pub use win_input::WindowsSendInput;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xisdesk_capture::CaptureBackend;
+    use xisdesk_input::{InputBackend, InputEvent};
 
+    #[cfg(not(windows))]
     #[test]
-    fn selects_monitor_and_reports_platform_honestly() {
+    fn non_windows_selects_monitor_and_reports_unsupported() {
         let mut cap = WindowsDxgiCapture::new();
         assert!(cap.select_monitor(1).is_ok());
         assert_eq!(cap.selected_monitor(), 1);
