@@ -4,6 +4,12 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.6.0-phase6] — 2026-12-19
+
+### Added
+- Servidor `servers/api` (Axum + Tokio): matriz RBAC (`SuperAdmin`, `Admin`, `Technician`, `AuthorizedUser`), endpoints de libreta de dispositivos con filtros, políticas de acceso desatendido (con MFA para admins), revocación de dispositivos, cierre forzado de sesiones y log de auditoría.
+- Migración PostgreSQL `servers/api/migrations/001_enterprise.sql`.
+
 ## [0.5.0-phase5] — 2026-12-19
 
 ### Added

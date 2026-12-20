@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 5 — Funcionalidades complementarias (base completada).
+> **Estado del proyecto:** FASE 6 — Administración empresarial (backend completado).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -64,12 +64,11 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [x] **Fase 3:** Comunicación (mensajes tipados, tickets firmados Ed25519, anti-replay, `servers/identity`, `servers/signaling` WebSocket, `servers/relay` ciego UDP y Docker Compose dev).
 - [x] **Fase 4:** Escritorio remoto (traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder`, `InputBackend`, controlador adaptativo, `platform-windows` aislado y vista `RemoteSessionPage.vue`; bindings nativos DXGI/WGC/`SendInput` pendientes de compilación en Windows 10/11 con Windows SDK).
 - [x] **Fase 5:** Funcionalidades complementarias (`file-transfer` con SHA-256 y sanitización de rutas, `clipboard` con opt-in y deduplicación, chat/notificaciones y `ReconnectPolicy` exponencial).
-- [ ] **Fase 6:** Administración empresarial (RBAC, grupos, auditoría, acceso desatendido, MFA).
+- [x] **Fase 6:** Administración empresarial (`servers/api` con RBAC, libreta de dispositivos, políticas de acceso desatendido con MFA, revocación, cierre forzado, auditoría y migración SQL).
 - [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 6)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 7)
 
-1. Crear `servers/api` (Axum) con RBAC (`SuperAdmin`, `Admin`, `Technician`, `AuthorizedUser`), grupos/departamentos, dispositivos, políticas de acceso desatendido y log de auditoría.
-2. Agregar migración SQL de usuarios, roles, grupos, políticas y auditoría.
-3. Añadir soporte de revocación de dispositivos y cierre forzado de sesiones.
+1. Crear `infrastructure/compose/docker-compose.prod.yml` con todos los servicios (`identity`, `signaling`, `relay`, `api`, `postgres`, `redis`, proxy TLS 1.3 Caddy/Nginx).
+2. Añadir configuración de monitoreo (Prometheus + Grafana) y guía de backups/restauración.

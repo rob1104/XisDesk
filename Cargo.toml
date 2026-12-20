@@ -15,6 +15,7 @@ members = [
     "servers/identity",
     "servers/signaling",
     "servers/relay",
+    "servers/api",
 ]
 # apps/desktop/src-tauri requiere WebView2 (Windows) o webkit2gtk-4.1/gtk3 (Linux).
 # Se excluye del build por defecto en headless Linux y se compila con Tauri CLI.
@@ -23,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0 OR MIT"

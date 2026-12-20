@@ -53,14 +53,13 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Política de reconexión automática con backoff exponencial acotado (`ReconnectPolicy`).
 - [ ] Integración de UI de explorador dual y panel de chat sobre sesiones activas (requiere transporte QUIC/P2P activo).
 
-### FASE 6 — Administración empresarial
-- [ ] `servers/api` y consola web (`apps/admin`).
-- [ ] RBAC completo: Superadministrador, Administrador, Técnico, Usuario autorizado.
-- [ ] Libreta de dispositivos (grupos, departamentos, etiquetas, búsqueda, filtros, estado online/offline).
-- [ ] Auditoría completa de sesiones y operaciones administrativas.
-- [ ] Acceso desatendido con políticas, credenciales protegidas y MFA para administradores.
-- [ ] Herramientas de administración remota autorizadas (reinicio, cierre/bloqueo de sesión, CPU/RAM, procesos).
-- [ ] Revocación de dispositivos y cierre forzado de sesiones.
+### FASE 6 — Administración empresarial *(Backend completado)*
+- [x] `servers/api` (Axum + Tokio) con RBAC (`SuperAdmin`, `Admin`, `Technician`, `AuthorizedUser`).
+- [x] Libreta de dispositivos (grupos, departamentos, etiquetas, búsqueda, filtros, estado online/offline).
+- [x] Políticas de acceso desatendido con exigencia de MFA para administradores y validación contra dispositivos revocados.
+- [x] Revocación inmediata de dispositivos, cierre forzado de sesiones y registro de auditoría (`GET /v1/audit`).
+- [x] Migración PostgreSQL `servers/api/migrations/001_enterprise.sql`.
+- [ ] Consola web administrativa (`apps/admin`) y persistencia `sqlx` conectada a PostgreSQL real.
 
 ### FASE 7 — Infraestructura de producción
 - [ ] Dockerfiles multi-stage optimizados y `docker-compose.prod.yml`.
