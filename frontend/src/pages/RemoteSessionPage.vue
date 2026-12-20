@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
 import {
   disconnectSession,
@@ -26,14 +27,15 @@ const viewportEl = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
 const aspectMode = ref<'fit' | 'actual' | 'stretch' | 'ratio169'>('fit')
 const isFullscreen = ref(false)
+const toolbarExpanded = ref(true)
 
 // Múltiples monitores
 const monitors = ref<MonitorInfo[]>([])
 const selectedMonitorId = ref(0)
 
 // Calidad de conexión
-const qualityPreset = ref<'low' | 'balanced' | 'high'>('balanced')
-const targetFps = ref(10)
+const qualityPreset = ref<'low' | 'balanced' | 'high' | 'native'>('high')
+const targetFps = ref(15)
 
 // Portapapeles por sesión (opt-in)
 const clipboardEnabled = ref(true)
@@ -48,18 +50,19 @@ let lastMoveSent = 0
 
 const monitorOptions = computed(() => {
   if (monitors.value.length === 0) {
-    return [{ label: 'Monitor 1 (principal)', value: 0 }]
+    return [{ label: 'Monitor 1', value: 0 }]
   }
   return monitors.value.map((m, idx) => ({
-    label: `Monitor ${idx + 1} (${m.width}×${m.height})${m.is_primary ? ' ★' : ''}`,
+    label: `Mon ${idx + 1} (${m.width}×${m.height})${m.is_primary ? ' ★' : ''}`,
     value: m.id,
   }))
 })
 
 const qualityOptions = [
-  { label: 'Baja (rápida)', value: 'low' },
-  { label: 'Balanceada', value: 'balanced' },
-  { label: 'Alta (nítida)', value: 'high' },
+  { label: 'Baja (960p)', value: 'low' },
+  { label: 'Balanceada (720p+)', value: 'balanced' },
+  { label: 'Alta (Full HD)', value: 'high' },
+  { label: 'Nativa (máxima)', value: 'native' },
 ]
 
 const aspectOptions = [
@@ -69,7 +72,7 @@ const aspectOptions = [
   { label: '16:9', value: 'ratio169' },
 ]
 
-const fpsOptions = [5, 10, 15, 24]
+const fpsOptions = [10, 15, 20, 24]
 
 const imageClass = computed(() => {
   switch (aspectMode.value) {
@@ -84,8 +87,27 @@ const imageClass = computed(() => {
   }
 })
 
+function onKeyDown(e: KeyboardEvent): void {
+  if (e.key === 'Escape' && isFullscreen.value) {
+    void setFullscreenState(false)
+  }
+}
+
+function onBrowserFullscreenChange(): void {
+  if (!store.runtimeAvailable) {
+    const active = Boolean(document.fullscreenElement)
+    isFullscreen.value = active
+    store.remoteFullscreen = active
+    toolbarExpanded.value = true
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onKeyDown)
+  document.addEventListener('fullscreenchange', onBrowserFullscreenChange)
+
   if (!store.runtimeAvailable) return
+
   unlisteners.push(
     await listenRemoteFrame((payload) => {
       remoteWidth.value = payload.width
@@ -120,8 +142,13 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('fullscreenchange', onBrowserFullscreenChange)
   for (const unlisten of unlisteners) {
     unlisten()
+  }
+  if (isFullscreen.value || store.remoteFullscreen) {
+    void setFullscreenState(false)
   }
 })
 
@@ -137,10 +164,12 @@ async function handleSelectMonitor(id: number): Promise<void> {
 async function applyQuality(): Promise<void> {
   const settings =
     qualityPreset.value === 'low'
-      ? { maxWidth: 640, jpegQuality: 38 }
-      : qualityPreset.value === 'high'
+      ? { maxWidth: 960, jpegQuality: 55 }
+      : qualityPreset.value === 'balanced'
         ? { maxWidth: 1280, jpegQuality: 72 }
-        : { maxWidth: 960, jpegQuality: 55 }
+        : qualityPreset.value === 'native'
+          ? { maxWidth: 0, jpegQuality: 90 }
+          : { maxWidth: 1920, jpegQuality: 84 }
   try {
     await setStreamQuality(settings.maxWidth, settings.jpegQuality, targetFps.value)
   } catch (err) {
@@ -197,7 +226,7 @@ function mapCoords(e: MouseEvent): { x: number; y: number } | null {
 
 async function handleMouseMove(e: MouseEvent): Promise<void> {
   const now = performance.now()
-  if (now - lastMoveSent < 30) return
+  if (now - lastMoveSent < 25) return
   const coords = mapCoords(e)
   if (!coords) return
   lastMoveSent = now
@@ -248,6 +277,7 @@ async function sendSpecialCombo(combo: SpecialCombo, label: string): Promise<voi
 
 async function handleDisconnect(): Promise<void> {
   try {
+    await setFullscreenState(false)
     await disconnectSession()
   } finally {
     frameDataUrl.value = null
@@ -256,169 +286,231 @@ async function handleDisconnect(): Promise<void> {
   }
 }
 
-async function toggleFullscreen(): Promise<void> {
-  if (!viewportEl.value) return
+async function setFullscreenState(next: boolean): Promise<void> {
   try {
-    if (!document.fullscreenElement) {
+    if (store.runtimeAvailable) {
+      await getCurrentWindow().setFullscreen(next)
+    } else if (next && viewportEl.value && !document.fullscreenElement) {
       await viewportEl.value.requestFullscreen()
-      isFullscreen.value = true
-    } else {
+    } else if (!next && document.fullscreenElement) {
       await document.exitFullscreen()
-      isFullscreen.value = false
     }
+    isFullscreen.value = next
+    store.remoteFullscreen = next
+    toolbarExpanded.value = !next
   } catch {
-    $q.notify({ type: 'warning', message: 'El modo pantalla completa no está disponible.' })
+    // fallback visual para que al menos se maximice el lienzo en WebView2
+    isFullscreen.value = next
+    store.remoteFullscreen = next
+    toolbarExpanded.value = !next
   }
+}
+
+async function toggleFullscreen(): Promise<void> {
+  await setFullscreenState(!isFullscreen.value)
 }
 </script>
 
 <template>
-  <div ref="viewportEl" class="column q-gutter-sm q-pa-md">
-    <q-card flat bordered>
-      <q-card-section class="q-py-xs row items-center q-col-gutter-xs flex-wrap">
-        <!-- Múltiples monitores -->
-        <div class="col-auto">
-          <q-select
-            :model-value="selectedMonitorId"
-            :options="monitorOptions"
-            emit-value
-            map-options
-            dense
-            outlined
-            label="Monitor"
-            style="min-width: 175px"
-            @update:model-value="handleSelectMonitor"
-          />
-        </div>
+  <div
+    ref="viewportEl"
+    class="remote-shell"
+    :class="isFullscreen ? 'remote-shell--fullscreen' : ''"
+  >
+    <!-- Barra de herramientas delgada estilo AnyDesk/RustDesk -->
+    <div
+      v-if="!isFullscreen || toolbarExpanded"
+      class="remote-toolbar row items-center no-wrap q-px-sm"
+      :class="isFullscreen ? 'remote-toolbar--floating' : ''"
+    >
+      <q-select
+        :model-value="selectedMonitorId"
+        :options="monitorOptions"
+        emit-value
+        map-options
+        dense
+        borderless
+        options-dense
+        dark
+        class="toolbar-select q-mr-xs"
+        style="min-width: 112px"
+        @update:model-value="handleSelectMonitor"
+      >
+        <template #prepend>
+          <q-icon name="monitor" size="15px" color="grey-4" />
+        </template>
+      </q-select>
 
-        <!-- Calidad de conexión -->
-        <div class="col-auto">
-          <q-select
-            v-model="qualityPreset"
-            :options="qualityOptions"
-            emit-value
-            map-options
-            dense
-            outlined
-            label="Calidad"
-            style="min-width: 140px"
-            @update:model-value="applyQuality"
-          />
-        </div>
+      <q-separator vertical dark inset class="q-mx-xs" />
 
-        <!-- FPS -->
-        <div class="col-auto">
-          <q-select
-            v-model="targetFps"
-            :options="fpsOptions"
-            dense
-            outlined
-            label="FPS"
-            style="min-width: 78px"
-            @update:model-value="applyQuality"
-          />
-        </div>
+      <q-select
+        v-model="qualityPreset"
+        :options="qualityOptions"
+        emit-value
+        map-options
+        dense
+        borderless
+        options-dense
+        dark
+        class="toolbar-select q-mr-xs"
+        style="min-width: 128px"
+        @update:model-value="applyQuality"
+      >
+        <template #prepend>
+          <q-icon name="hd" size="15px" color="primary" />
+        </template>
+      </q-select>
 
-        <!-- Relación de aspecto / escala -->
-        <div class="col-auto">
-          <q-select
-            v-model="aspectMode"
-            :options="aspectOptions"
-            emit-value
-            map-options
-            dense
-            outlined
-            label="Aspecto"
-            style="min-width: 112px"
-          />
-        </div>
+      <q-select
+        v-model="targetFps"
+        :options="fpsOptions"
+        dense
+        borderless
+        options-dense
+        dark
+        suffix="fps"
+        class="toolbar-select q-mr-xs"
+        style="min-width: 66px"
+        @update:model-value="applyQuality"
+      />
 
-        <q-space />
+      <q-select
+        v-model="aspectMode"
+        :options="aspectOptions"
+        emit-value
+        map-options
+        dense
+        borderless
+        options-dense
+        dark
+        class="toolbar-select"
+        style="min-width: 82px"
+      >
+        <template #prepend>
+          <q-icon name="aspect_ratio" size="15px" color="grey-4" />
+        </template>
+      </q-select>
 
-        <!-- Portapapeles -->
-        <div class="col-auto row items-center q-gutter-xs">
-          <q-toggle
-            v-model="clipboardEnabled"
-            dense
-            color="primary"
-            label="Portapapeles"
-            class="q-mr-xs"
-          />
-          <q-btn
-            flat
-            dense
-            round
-            icon="content_paste_go"
-            aria-label="Enviar portapapeles"
-            @click="handleSendClipboard"
+      <q-space />
+
+      <span v-if="remoteWidth > 0" class="text-caption text-grey-5 q-mr-sm gt-xs">
+        {{ remoteWidth }}×{{ remoteHeight }} · #{{ frameCount }}
+      </span>
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        :color="clipboardEnabled ? 'primary' : 'grey-5'"
+        icon="content_paste"
+        @click="clipboardEnabled = !clipboardEnabled"
+      >
+        <q-tooltip>
+          Portapapeles {{ clipboardEnabled ? 'activado' : 'desactivado' }} (clic para alternar)
+        </q-tooltip>
+      </q-btn>
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        color="grey-3"
+        icon="content_paste_go"
+        aria-label="Enviar portapapeles"
+        @click="handleSendClipboard"
+      >
+        <q-tooltip>Enviar portapapeles local al equipo remoto</q-tooltip>
+      </q-btn>
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        color="grey-3"
+        icon="folder_copy"
+        aria-label="Transferir archivos"
+        @click="router.push('/files')"
+      >
+        <q-tooltip>Transferencia de archivos (SHA-256)</q-tooltip>
+      </q-btn>
+
+      <q-btn-dropdown flat dense round size="sm" color="grey-3" icon="keyboard" dropdown-icon="none">
+        <q-list dense style="min-width: 210px">
+          <q-item
+            clickable
+            v-close-popup
+            @click="sendSpecialCombo('ctrl_shift_esc', 'Ctrl+Shift+Esc')"
           >
-            <q-tooltip>Enviar portapapeles local al equipo remoto</q-tooltip>
-          </q-btn>
-
-          <q-btn
-            flat
-            dense
-            round
-            icon="folder_copy"
-            aria-label="Transferir archivos"
-            @click="router.push('/files')"
+            <q-item-section>Administrador de tareas</q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('alt_tab', 'Alt+Tab')">
+            <q-item-section>Cambiar ventana (Alt + Tab)</q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('win_lock', 'Win+L')">
+            <q-item-section>Bloquear (Win + L)</q-item-section>
+          </q-item>
+          <q-item
+            clickable
+            v-close-popup
+            @click="sendSpecialCombo('ctrl_alt_del', 'Ctrl+Alt+Supr')"
           >
-            <q-tooltip>Transferencia de archivos (SHA-256)</q-tooltip>
-          </q-btn>
+            <q-item-section>Ctrl + Alt + Supr</q-item-section>
+          </q-item>
+        </q-list>
+      </q-btn-dropdown>
 
-          <q-btn-dropdown flat dense icon="keyboard" label="Atajos" no-caps>
-            <q-list dense>
-              <q-item
-                clickable
-                v-close-popup
-                @click="sendSpecialCombo('ctrl_shift_esc', 'Ctrl+Shift+Esc')"
-              >
-                <q-item-section>Administrador de tareas</q-item-section>
-              </q-item>
-              <q-item clickable v-close-popup @click="sendSpecialCombo('alt_tab', 'Alt+Tab')">
-                <q-item-section>Cambiar ventana (Alt + Tab)</q-item-section>
-              </q-item>
-              <q-item clickable v-close-popup @click="sendSpecialCombo('win_lock', 'Win+L')">
-                <q-item-section>Bloquear (Win + L)</q-item-section>
-              </q-item>
-              <q-item
-                clickable
-                v-close-popup
-                @click="sendSpecialCombo('ctrl_alt_del', 'Ctrl+Alt+Supr')"
-              >
-                <q-item-section>Ctrl + Alt + Supr (requiere servicio)</q-item-section>
-              </q-item>
-            </q-list>
-          </q-btn-dropdown>
+      <q-btn
+        v-if="isFullscreen"
+        flat
+        dense
+        round
+        size="sm"
+        color="grey-3"
+        icon="expand_less"
+        @click="toolbarExpanded = false"
+      >
+        <q-tooltip>Ocultar barra</q-tooltip>
+      </q-btn>
 
-          <q-btn
-            flat
-            dense
-            round
-            :icon="isFullscreen ? 'fullscreen_exit' : 'fullscreen'"
-            aria-label="Pantalla completa"
-            @click="toggleFullscreen"
-          />
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        color="grey-3"
+        :icon="isFullscreen ? 'fullscreen_exit' : 'fullscreen'"
+        aria-label="Pantalla completa"
+        @click="toggleFullscreen"
+      >
+        <q-tooltip>{{ isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa' }}</q-tooltip>
+      </q-btn>
 
-          <q-btn
-            unelevated
-            dense
-            no-caps
-            color="negative"
-            icon="call_end"
-            label="Desconectar"
-            class="q-px-sm"
-            @click="handleDisconnect"
-          />
-        </div>
-      </q-card-section>
-    </q-card>
+      <q-btn
+        unelevated
+        dense
+        no-caps
+        size="sm"
+        color="negative"
+        icon="call_end"
+        label="Desconectar"
+        class="q-ml-xs q-px-sm"
+        @click="handleDisconnect"
+      />
+    </div>
 
-    <q-card
-      flat
-      bordered
-      class="remote-canvas flex flex-center text-center"
-      :class="{ 'q-pa-xl': !frameDataUrl }"
+    <!-- Pestaña flotante mínima para mostrar la barra en pantalla completa -->
+    <div v-else class="toolbar-handle" @click="toolbarExpanded = true">
+      <q-icon name="expand_more" size="16px" />
+      <span class="text-caption q-ml-xs">XisDesk</span>
+    </div>
+
+    <!-- Lienzo de escritorio remoto a pantalla completa sin bordes ni desperdicio -->
+    <div
+      class="remote-canvas"
+      :class="{ 'remote-canvas--scroll': aspectMode === 'actual' }"
       @contextmenu.prevent
     >
       <img
@@ -434,54 +526,145 @@ async function toggleFullscreen(): Promise<void> {
         @wheel.prevent="handleWheel"
       />
 
-      <div v-else class="column items-center q-gutter-sm" style="max-width: 560px">
-        <q-icon name="desktop_windows" size="56px" color="grey-6" />
-        <div class="text-h6">Esperando transmisión de pantalla</div>
-        <div class="text-body2 text-grey">
-          Conéctate al servidor desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto
-          y espera a que el equipo anfitrión acepte la conexión.
+      <div v-else class="column items-center justify-center full-height q-pa-xl text-center">
+        <q-icon name="desktop_windows" size="56px" color="grey-7" class="q-mb-sm" />
+        <div class="text-h6 text-grey-3">Esperando transmisión de pantalla</div>
+        <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 520px">
+          Conéctate desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto y espera a
+          que el equipo anfitrión acepte la conexión.
         </div>
       </div>
-    </q-card>
-
-    <div v-if="remoteWidth > 0" class="text-caption text-grey row justify-between q-px-xs">
-      <span>Resolución remota: {{ remoteWidth }}×{{ remoteHeight }} · Monitor #{{ selectedMonitorId + 1 }}</span>
-      <span>{{ frameCount }} frames recibidos</span>
     </div>
   </div>
 </template>
 
 <style scoped>
-.remote-canvas {
-  min-height: 460px;
-  overflow: auto;
+.remote-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: calc(100vh - 45px);
   background: #000;
+  overflow: hidden;
 }
+
+.remote-shell--fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 3000;
+}
+
+.remote-toolbar {
+  height: 36px;
+  min-height: 36px;
+  background: #11161d;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  color: #e5e7eb;
+  overflow-x: auto;
+}
+
+.remote-toolbar--floating {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: auto;
+  max-width: 98vw;
+  border-radius: 0 0 10px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-top: none;
+  background: rgba(17, 22, 29, 0.92);
+  backdrop-filter: blur(8px);
+  z-index: 10;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.toolbar-handle {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  padding: 2px 12px;
+  border-radius: 0 0 8px 8px;
+  background: rgba(17, 22, 29, 0.72);
+  color: #e5e7eb;
+  cursor: pointer;
+  z-index: 10;
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}
+
+.toolbar-handle:hover {
+  opacity: 1;
+}
+
+.toolbar-select :deep(.q-field__control) {
+  min-height: 28px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.toolbar-select :deep(.q-field__native) {
+  min-height: 28px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.remote-canvas {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  overflow: hidden;
+}
+
+.remote-canvas--scroll {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
 .fit-img {
   width: 100%;
-  max-height: 76vh;
+  height: 100%;
   object-fit: contain;
-  cursor: crosshair;
+  cursor: default;
   user-select: none;
 }
+
 .actual-img {
+  width: auto;
+  height: auto;
   max-width: none;
-  cursor: crosshair;
+  max-height: none;
+  cursor: default;
   user-select: none;
 }
+
 .stretch-img {
   width: 100%;
-  height: 76vh;
+  height: 100%;
   object-fit: fill;
-  cursor: crosshair;
+  cursor: default;
   user-select: none;
 }
+
 .ratio-169-img {
   width: 100%;
-  max-height: 76vh;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
   aspect-ratio: 16 / 9;
   object-fit: contain;
-  cursor: crosshair;
+  cursor: default;
   user-select: none;
 }
 </style>

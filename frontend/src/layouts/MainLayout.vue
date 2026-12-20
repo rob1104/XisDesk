@@ -68,6 +68,7 @@ async function submitServerConnect(): Promise<void> {
   <q-layout view="hHh lpR fFf">
     <!-- Barra superior compacta estilo AnyDesk con identidad propia XisDesk -->
     <q-header
+      v-if="!store.remoteFullscreen"
       bordered
       :class="$q.dark.isActive ? 'bg-dark-bar text-grey-2' : 'bg-white text-grey-9'"
     >
@@ -233,7 +234,12 @@ async function submitServerConnect(): Promise<void> {
     </q-header>
 
     <q-page-container>
-      <q-page :class="$q.dark.isActive ? 'page-dark' : 'page-light'">
+      <q-page
+        :class="[
+          $q.dark.isActive ? 'page-dark' : 'page-light',
+          store.remoteFullscreen ? 'page-fullscreen' : '',
+        ]"
+      >
         <router-view />
       </q-page>
     </q-page-container>
@@ -349,6 +355,12 @@ async function submitServerConnect(): Promise<void> {
 .page-light {
   background: #f4f6fa;
   min-height: calc(100vh - 45px);
+}
+.page-fullscreen {
+  min-height: 100vh !important;
+  height: 100vh;
+  overflow: hidden;
+  background: #000 !important;
 }
 .tab-pill-active {
   background: rgba(22, 163, 74, 0.18);

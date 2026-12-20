@@ -66,6 +66,7 @@ export const useAppStore = defineStore('app', () => {
 
   const accountDialogOpen = ref(false)
   const serverDialogOpen = ref(false)
+  const remoteFullscreen = ref(false)
 
   const formattedDeviceId = computed(() => {
     const id = device.value?.device_id
@@ -259,6 +260,7 @@ export const useAppStore = defineStore('app', () => {
     availableGroups,
     accountDialogOpen,
     serverDialogOpen,
+    remoteFullscreen,
     formattedDeviceId,
     identityUrl,
     signalingUrl,

@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use xisdesk_capture::{
-    encode_raw_frame_to_jpeg, pack_relay_video_packet, unpack_relay_video_packet, CaptureBackend,
-    MonitorInfo, SessionControlCommand, RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG,
-    RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_JPEG,
+    encode_raw_frame_hq_jpeg, split_video_into_chunks, unpack_relay_video_packet, CaptureBackend,
+    MonitorInfo, SessionControlCommand, VideoFrameReassembler, RELAY_MSG_CLIPBOARD_TEXT,
+    RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL,
+    RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -29,9 +30,9 @@ use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
 use xisdesk_protocol::PeerRole;
 use xisdesk_security::sha256_hex;
 
-const DEFAULT_MAX_JPEG_WIDTH: u32 = 960;
-const DEFAULT_JPEG_QUALITY: u8 = 55;
-const DEFAULT_FPS: u8 = 10;
+const DEFAULT_MAX_JPEG_WIDTH: u32 = 1920;
+const DEFAULT_JPEG_QUALITY: u8 = 78;
+const DEFAULT_FPS: u8 = 15;
 const UDP_FILE_CHUNK_SIZE: usize = 24_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,6 +329,7 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
     let settings_tx = settings.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
+        let mut frame_id: u32 = 0;
         while !stop_tx.load(Ordering::SeqCst) {
             let current = settings_tx
                 .lock()
@@ -350,11 +352,20 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                 Ok(raw) => {
                     let orig_w = raw.width;
                     let orig_h = raw.height;
-                    match encode_raw_frame_to_jpeg(&raw, current.max_width, current.jpeg_quality) {
+                    match encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality) {
                         Ok(jpeg) => {
-                            let packet = pack_relay_video_packet(orig_w, orig_h, &jpeg);
-                            if let Err(err) = relay_tx.send_opaque(&packet).await {
-                                tracing::warn!(error = %err, "error al enviar frame por relay");
+                            frame_id = frame_id.wrapping_add(1);
+                            let chunks = split_video_into_chunks(frame_id, orig_w, orig_h, &jpeg);
+                            let multi_chunk = chunks.len() > 1;
+                            for (idx, chunk) in chunks.iter().enumerate() {
+                                if let Err(err) = relay_tx.send_opaque(chunk).await {
+                                    tracing::warn!(error = %err, "error al enviar chunk de video por relay");
+                                    break;
+                                }
+                                // Pequeña pausa entre fragmentos para evitar pérdida UDP en Wi-Fi.
+                                if multi_chunk && idx + 1 < chunks.len() {
+                                    tokio::time::sleep(Duration::from_micros(300)).await;
+                                }
                             }
                         }
                         Err(err) => {
@@ -418,8 +429,8 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                                         fps,
                                     } => {
                                         if let Ok(mut g) = settings.lock() {
-                                            g.max_width = max_width.clamp(480, 1280);
-                                            g.jpeg_quality = jpeg_quality.clamp(25, 85);
+                                            g.max_width = max_width.clamp(0, 3840);
+                                            g.jpeg_quality = jpeg_quality.clamp(35, 92);
                                             g.fps = fps.clamp(1, 30);
                                         }
                                     }
@@ -458,6 +469,7 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
 fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<AtomicBool>) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
+        let mut reassembler = VideoFrameReassembler::new();
         // Solicitar lista de monitores por si se perdió el paquete inicial.
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
@@ -473,6 +485,21 @@ fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc
                         continue;
                     }
                     match packet[0] {
+                        RELAY_MSG_VIDEO_CHUNK => {
+                            if let Some((width, height, jpeg_bytes)) =
+                                reassembler.push_chunk(&packet)
+                            {
+                                let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
+                                let _ = app.emit(
+                                    "remote-frame",
+                                    RemoteFrameEvent {
+                                        jpeg_base64,
+                                        width,
+                                        height,
+                                    },
+                                );
+                            }
+                        }
                         RELAY_MSG_VIDEO_JPEG => {
                             if let Ok((width, height, jpeg_bytes)) =
                                 unpack_relay_video_packet(&packet)
