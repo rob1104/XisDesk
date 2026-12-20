@@ -35,6 +35,26 @@ import {
 const LS_SERVER_HOST = 'xisdesk_server_host'
 const LS_ACCOUNT_TOKEN = 'xisdesk_account_token'
 const LS_ACCOUNT_USER = 'xisdesk_account_user'
+const LS_RECENT_HOSTS = 'xisdesk_recent_hosts'
+const MAX_RECENT_HOSTS = 12
+
+export interface RecentHostRecord {
+  device_id: string
+  custom_name?: string
+  last_connected_at: string
+  thumbnail?: string
+}
+
+function loadRecentHosts(): RecentHostRecord[] {
+  try {
+    const raw = localStorage.getItem(LS_RECENT_HOSTS)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? (parsed as RecentHostRecord[]) : []
+  } catch {
+    return []
+  }
+}
 
 export const useAppStore = defineStore('app', () => {
   const brand = ref<BrandConfig>(DEFAULT_BRAND)
@@ -62,6 +82,9 @@ export const useAppStore = defineStore('app', () => {
     })(),
   )
   const savedDevices = ref<SavedDeviceRecord[]>([])
+  const recentHosts = ref<RecentHostRecord[]>(loadRecentHosts())
+  const activeRemoteDeviceId = ref<string | null>(null)
+
   const unattendedStatus = ref<UnattendedSecurityStatus>({
     password_configured: false,
     allow_interactive: true,
@@ -289,6 +312,58 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  function persistRecentHosts(): void {
+    try {
+      localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(recentHosts.value))
+    } catch {
+      // Si se llena el almacenamiento, conservar solo los 6 más recientes sin miniatura extra.
+      try {
+        const trimmed = recentHosts.value.slice(0, 6).map((h) => ({ ...h, thumbnail: undefined }))
+        localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(trimmed))
+      } catch {
+        // ignorar
+      }
+    }
+  }
+
+  function recordRecentHost(rawDeviceId: string, customName?: string): void {
+    const clean = rawDeviceId.replace(/\D/g, '')
+    if (clean.length !== 9) return
+    activeRemoteDeviceId.value = clean
+    const existing = recentHosts.value.find((h) => h.device_id === clean)
+    const saved = savedDevices.value.find((d) => d.device_id === clean)
+    const record: RecentHostRecord = {
+      device_id: clean,
+      custom_name: customName || saved?.custom_name || existing?.custom_name,
+      last_connected_at: new Date().toISOString(),
+      thumbnail: existing?.thumbnail,
+    }
+    recentHosts.value = [
+      record,
+      ...recentHosts.value.filter((h) => h.device_id !== clean),
+    ].slice(0, MAX_RECENT_HOSTS)
+    persistRecentHosts()
+  }
+
+  function updateRecentThumbnail(deviceId: string, thumbnailDataUrl: string): void {
+    const clean = deviceId.replace(/\D/g, '')
+    const idx = recentHosts.value.findIndex((h) => h.device_id === clean)
+    if (idx === -1) return
+    const current = recentHosts.value[idx]
+    if (!current) return
+    recentHosts.value[idx] = {
+      ...current,
+      thumbnail: thumbnailDataUrl,
+    }
+    persistRecentHosts()
+  }
+
+  function removeRecentHost(deviceId: string): void {
+    const clean = deviceId.replace(/\D/g, '')
+    recentHosts.value = recentHosts.value.filter((h) => h.device_id !== clean)
+    persistRecentHosts()
+  }
+
   return {
     brand,
     device,
@@ -304,6 +379,8 @@ export const useAppStore = defineStore('app', () => {
     accountToken,
     accountUser,
     savedDevices,
+    recentHosts,
+    activeRemoteDeviceId,
     unattendedStatus,
     availableGroups,
     accountDialogOpen,
@@ -327,6 +404,9 @@ export const useAppStore = defineStore('app', () => {
     refreshSavedDevices,
     saveDevice,
     removeSavedDevice,
+    recordRecentHost,
+    updateRecentThumbnail,
+    removeRecentHost,
     checkUpdates,
     applyUpdate,
     initialize,

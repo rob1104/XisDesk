@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use xisdesk_capture::{
-    encode_raw_frame_hq_jpeg, split_video_into_chunks, unpack_relay_video_packet, CaptureBackend,
-    MonitorInfo, SessionControlCommand, VideoFrameReassembler, RELAY_MSG_CLIPBOARD_TEXT,
-    RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL,
-    RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    encode_raw_frame_hq_jpeg, fast_frame_hash, split_video_into_chunks, unpack_relay_video_packet,
+    CaptureBackend, MonitorInfo, SessionControlCommand, VideoFrameReassembler,
+    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
+    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -30,9 +30,9 @@ use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
 use xisdesk_protocol::PeerRole;
 use xisdesk_security::sha256_hex;
 
-const DEFAULT_MAX_JPEG_WIDTH: u32 = 1920;
-const DEFAULT_JPEG_QUALITY: u8 = 78;
-const DEFAULT_FPS: u8 = 15;
+const DEFAULT_MAX_JPEG_WIDTH: u32 = 1600;
+const DEFAULT_JPEG_QUALITY: u8 = 72;
+const DEFAULT_FPS: u8 = 24;
 const UDP_FILE_CHUNK_SIZE: usize = 24_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,48 +330,59 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
         let mut frame_id: u32 = 0;
+        let mut last_hash: u64 = 0;
+        let mut last_sent = std::time::Instant::now() - Duration::from_secs(5);
+
         while !stop_tx.load(Ordering::SeqCst) {
+            let tick_start = std::time::Instant::now();
             let current = settings_tx
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let prev_hash = last_hash;
+            let force_keyframe = last_sent.elapsed() >= Duration::from_millis(900);
 
-            let captured = tokio::task::spawn_blocking(move || {
+            // Capturar, verificar cambios y codificar JPEG fuera del runtime async para no bloquear clics.
+            let work = tokio::task::spawn_blocking(move || {
                 let _ = capture.select_monitor(current.selected_monitor);
-                let res = capture.capture_frame();
+                let res = capture.capture_frame().map(|raw| {
+                    let hash = fast_frame_hash(&raw);
+                    if !force_keyframe && hash == prev_hash {
+                        return Ok(None);
+                    }
+                    let orig_w = raw.width;
+                    let orig_h = raw.height;
+                    encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality)
+                        .map(|jpeg| Some((orig_w, orig_h, hash, jpeg)))
+                });
                 (capture, res)
             })
             .await;
 
-            let Ok((cap_back, frame_res)) = captured else {
+            let Ok((cap_back, frame_res)) = work else {
                 break;
             };
             capture = cap_back;
 
             match frame_res {
-                Ok(raw) => {
-                    let orig_w = raw.width;
-                    let orig_h = raw.height;
-                    match encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality) {
-                        Ok(jpeg) => {
-                            frame_id = frame_id.wrapping_add(1);
-                            let chunks = split_video_into_chunks(frame_id, orig_w, orig_h, &jpeg);
-                            let multi_chunk = chunks.len() > 1;
-                            for (idx, chunk) in chunks.iter().enumerate() {
-                                if let Err(err) = relay_tx.send_opaque(chunk).await {
-                                    tracing::warn!(error = %err, "error al enviar chunk de video por relay");
-                                    break;
-                                }
-                                // Pequeña pausa entre fragmentos para evitar pérdida UDP en Wi-Fi.
-                                if multi_chunk && idx + 1 < chunks.len() {
-                                    tokio::time::sleep(Duration::from_micros(300)).await;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "error al codificar frame JPEG");
+                Ok(Ok(Some((orig_w, orig_h, hash, jpeg)))) => {
+                    last_hash = hash;
+                    last_sent = std::time::Instant::now();
+                    frame_id = frame_id.wrapping_add(1);
+                    let chunks = split_video_into_chunks(frame_id, orig_w, orig_h, &jpeg);
+                    // Sin sleep entre chunks: en Windows sleep(300us) duerme ~15.6ms por chunk.
+                    for chunk in &chunks {
+                        if let Err(err) = relay_tx.send_opaque(chunk).await {
+                            tracing::warn!(error = %err, "error al enviar chunk de video por relay");
+                            break;
                         }
                     }
+                }
+                Ok(Ok(None)) => {
+                    // Pantalla sin cambios: no gastar CPU ni ancho de banda.
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "error al codificar frame JPEG");
                 }
                 Err(err) => {
                     let _ = app_tx.emit(
@@ -387,8 +398,11 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                 }
             }
 
-            let delay_ms = (1000u64 / u64::from(current.fps.clamp(1, 30))).max(33);
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let target_interval = Duration::from_millis((1000u64 / u64::from(current.fps.clamp(1, 30))).max(16));
+            let elapsed = tick_start.elapsed();
+            if let Some(remaining) = target_interval.checked_sub(elapsed) {
+                tokio::time::sleep(remaining).await;
+            }
         }
     });
 

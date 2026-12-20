@@ -35,7 +35,7 @@ const selectedMonitorId = ref(0)
 
 // Calidad de conexión
 const qualityPreset = ref<'low' | 'balanced' | 'high' | 'native'>('high')
-const targetFps = ref(15)
+const targetFps = ref(24)
 
 // Portapapeles por sesión (opt-in)
 const clipboardEnabled = ref(true)
@@ -47,6 +47,9 @@ const frameCount = ref(0)
 
 const unlisteners: UnlistenFn[] = []
 let lastMoveSent = 0
+let moveInFlight = false
+let pendingMove: { x: number; y: number } | null = null
+let lastThumbnailCaptured = 0
 
 const monitorOptions = computed(() => {
   if (monitors.value.length === 0) {
@@ -61,7 +64,7 @@ const monitorOptions = computed(() => {
 const qualityOptions = [
   { label: 'Baja (960p)', value: 'low' },
   { label: 'Balanceada (720p+)', value: 'balanced' },
-  { label: 'Alta (Full HD)', value: 'high' },
+  { label: 'Alta (1600p)', value: 'high' },
   { label: 'Nativa (máxima)', value: 'native' },
 ]
 
@@ -72,7 +75,7 @@ const aspectOptions = [
   { label: '16:9', value: 'ratio169' },
 ]
 
-const fpsOptions = [10, 15, 20, 24]
+const fpsOptions = [15, 24, 30]
 
 const imageClass = computed(() => {
   switch (aspectMode.value) {
@@ -86,6 +89,33 @@ const imageClass = computed(() => {
       return 'fit-img'
   }
 })
+
+function captureThumbnail(dataUrl: string): void {
+  const targetId = store.activeRemoteDeviceId
+  if (!targetId) return
+  const now = performance.now()
+  if (lastThumbnailCaptured > 0 && now - lastThumbnailCaptured < 8000) return
+  lastThumbnailCaptured = now
+
+  const img = new Image()
+  img.onload = () => {
+    const thumbW = 320
+    const thumbH = Math.max(1, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * thumbW))
+    const canvas = document.createElement('canvas')
+    canvas.width = thumbW
+    canvas.height = thumbH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(img, 0, 0, thumbW, thumbH)
+    try {
+      const thumbUrl = canvas.toDataURL('image/jpeg', 0.65)
+      store.updateRecentThumbnail(targetId, thumbUrl)
+    } catch {
+      // ignorar si el canvas falla
+    }
+  }
+  img.src = dataUrl
+}
 
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && isFullscreen.value) {
@@ -110,10 +140,12 @@ onMounted(async () => {
 
   unlisteners.push(
     await listenRemoteFrame((payload) => {
+      const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
       remoteWidth.value = payload.width
       remoteHeight.value = payload.height
-      frameDataUrl.value = `data:image/jpeg;base64,${payload.jpeg_base64}`
+      frameDataUrl.value = url
       frameCount.value += 1
+      captureThumbnail(url)
     }),
   )
   unlisteners.push(
@@ -166,10 +198,10 @@ async function applyQuality(): Promise<void> {
     qualityPreset.value === 'low'
       ? { maxWidth: 960, jpegQuality: 55 }
       : qualityPreset.value === 'balanced'
-        ? { maxWidth: 1280, jpegQuality: 72 }
+        ? { maxWidth: 1280, jpegQuality: 68 }
         : qualityPreset.value === 'native'
-          ? { maxWidth: 0, jpegQuality: 90 }
-          : { maxWidth: 1920, jpegQuality: 84 }
+          ? { maxWidth: 0, jpegQuality: 88 }
+          : { maxWidth: 1600, jpegQuality: 72 }
   try {
     await setStreamQuality(settings.maxWidth, settings.jpegQuality, targetFps.value)
   } catch (err) {
@@ -224,37 +256,51 @@ function mapCoords(e: MouseEvent): { x: number; y: number } | null {
   }
 }
 
-async function handleMouseMove(e: MouseEvent): Promise<void> {
-  const now = performance.now()
-  if (now - lastMoveSent < 25) return
+function flushMouseMove(): void {
+  if (moveInFlight || !pendingMove) return
+  const next = pendingMove
+  pendingMove = null
+  moveInFlight = true
+  lastMoveSent = performance.now()
+  void sendInputEvent({
+    type: 'mouse_move',
+    x: next.x,
+    y: next.y,
+    monitor_id: selectedMonitorId.value,
+  })
+    .catch(() => {})
+    .finally(() => {
+      moveInFlight = false
+      if (pendingMove) {
+        flushMouseMove()
+      }
+    })
+}
+
+function handleMouseMove(e: MouseEvent): void {
   const coords = mapCoords(e)
   if (!coords) return
-  lastMoveSent = now
-  try {
-    await sendInputEvent({
-      type: 'mouse_move',
-      x: coords.x,
-      y: coords.y,
-      monitor_id: selectedMonitorId.value,
-    })
-  } catch {
-    // Evita saturar notificaciones en movimiento continuo.
+  pendingMove = coords
+  if (!moveInFlight && performance.now() - lastMoveSent >= 16) {
+    flushMouseMove()
   }
 }
 
-async function handleMouseButton(e: MouseEvent, pressed: boolean): Promise<void> {
+function handleMouseButton(e: MouseEvent, pressed: boolean): void {
   const button = mapMouseButton(e.button)
   if (!button) return
+  pendingMove = null
   const coords = mapCoords(e)
-  if (coords && pressed) {
-    await sendInputEvent({
+  // Enviar posición y clic de inmediato sin esperar a movimientos previos.
+  if (coords) {
+    void sendInputEvent({
       type: 'mouse_move',
       x: coords.x,
       y: coords.y,
       monitor_id: selectedMonitorId.value,
     }).catch(() => {})
   }
-  await sendInputEvent({ type: 'mouse_button', button, pressed }).catch(() => {})
+  void sendInputEvent({ type: 'mouse_button', button, pressed }).catch(() => {})
 }
 
 async function handleWheel(e: WheelEvent): Promise<void> {

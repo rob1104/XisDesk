@@ -39,6 +39,27 @@ pub enum SessionControlCommand {
     RequestMonitors,
 }
 
+/// Hash rápido por muestreo para detectar frames idénticos y evitar recodificarlos.
+pub fn fast_frame_hash(frame: &RawFrame) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= (frame.width as u64) << 32 | (frame.height as u64);
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+
+    // Muestrear ~1024 posiciones distribuidas en el buffer para tardar solo unos microsegundos.
+    let len = frame.data.len();
+    if len == 0 {
+        return hash;
+    }
+    let step = (len / 1024).max(16);
+    let mut idx = 0usize;
+    while idx < len {
+        hash ^= u64::from(frame.data[idx]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        idx += step;
+    }
+    hash
+}
+
 /// Convierte un `RawFrame` (`BGRA8` o `RGBA8`) a JPEG de alta calidad sin forzar compresión extrema.
 /// Si `max_width == 0` o `>= frame.width`, mantiene la resolución nativa completa.
 pub fn encode_raw_frame_hq_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Result<Vec<u8>> {
@@ -84,7 +105,8 @@ pub fn encode_raw_frame_hq_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -
     let resized = if max_width > 0 && frame.width > max_width {
         let new_h = ((u64::from(frame.height) * u64::from(max_width)) / u64::from(frame.width))
             .max(1) as u32;
-        image::imageops::resize(&img, max_width, new_h, FilterType::Triangle)
+        // Nearest es ~8x más rápido que Triangle y mantiene el texto de escritorio más nítido.
+        image::imageops::resize(&img, max_width, new_h, FilterType::Nearest)
     } else {
         img
     };

@@ -20,10 +20,16 @@ const router = useRouter()
 const store = useAppStore()
 
 const remoteId = ref('')
-const activeTab = ref<'devices' | 'favorites' | 'recent'>('devices')
+const activeTab = ref<'devices' | 'favorites' | 'recent'>(
+  store.accountUser ? 'devices' : 'recent',
+)
 const viewMode = ref<'grid' | 'list'>('grid')
 const selectedGroup = ref<string>('Todos')
 const searchQuery = ref('')
+
+// Autocompletado estilo AnyDesk en la barra de dirección
+const showSuggestions = ref(false)
+const activeSuggestionIdx = ref(-1)
 
 const statusMessage = ref<string | null>(null)
 const statusError = ref<string | null>(null)
@@ -84,6 +90,46 @@ onBeforeUnmount(() => {
 
 const groupFilterOptions = computed(() => ['Todos', ...store.availableGroups])
 
+interface SuggestionItem {
+  device_id: string
+  custom_name?: string
+  thumbnail?: string
+  source: 'recent' | 'saved'
+}
+
+const addressSuggestions = computed<SuggestionItem[]>(() => {
+  const raw = remoteId.value.trim().toLowerCase()
+  const digits = raw.replace(/\D/g, '')
+  const map = new Map<string, SuggestionItem>()
+
+  for (const r of store.recentHosts) {
+    map.set(r.device_id, {
+      device_id: r.device_id,
+      custom_name: r.custom_name,
+      thumbnail: r.thumbnail,
+      source: 'recent',
+    })
+  }
+  for (const s of store.savedDevices) {
+    const existing = map.get(s.device_id)
+    map.set(s.device_id, {
+      device_id: s.device_id,
+      custom_name: s.custom_name || existing?.custom_name,
+      thumbnail: existing?.thumbnail,
+      source: 'saved',
+    })
+  }
+
+  return Array.from(map.values())
+    .filter((item) => {
+      if (!raw) return true
+      if (digits && item.device_id.includes(digits)) return true
+      if (item.custom_name && item.custom_name.toLowerCase().includes(raw)) return true
+      return false
+    })
+    .slice(0, 6)
+})
+
 const filteredDevices = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return store.savedDevices.filter((d) => {
@@ -105,6 +151,55 @@ function formatId(id: string): string {
   return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`
 }
 
+function formatRelativeTime(iso: string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000))
+  if (diffSec < 60) return 'Hace unos segundos'
+  const min = Math.floor(diffSec / 60)
+  if (min < 60) return `Hace ${min} min`
+  const hrs = Math.floor(min / 60)
+  if (hrs < 24) return `Hace ${hrs} h`
+  const days = Math.floor(hrs / 24)
+  return days === 1 ? 'Ayer' : `Hace ${days} días`
+}
+
+function selectSuggestion(item: SuggestionItem): void {
+  remoteId.value = formatId(item.device_id)
+  showSuggestions.value = false
+  activeSuggestionIdx.value = -1
+  void connectToId(item.device_id)
+}
+
+function onAddressKeydown(e: KeyboardEvent): void {
+  const list = addressSuggestions.value
+  if (e.key === 'ArrowDown' && list.length > 0) {
+    e.preventDefault()
+    showSuggestions.value = true
+    activeSuggestionIdx.value = (activeSuggestionIdx.value + 1) % list.length
+  } else if (e.key === 'ArrowUp' && list.length > 0) {
+    e.preventDefault()
+    showSuggestions.value = true
+    activeSuggestionIdx.value = (activeSuggestionIdx.value - 1 + list.length) % list.length
+  } else if (e.key === 'Escape') {
+    showSuggestions.value = false
+    activeSuggestionIdx.value = -1
+  } else if (e.key === 'Enter') {
+    const picked = showSuggestions.value ? list[activeSuggestionIdx.value] : undefined
+    if (picked) {
+      e.preventDefault()
+      selectSuggestion(picked)
+    } else {
+      showSuggestions.value = false
+      void connectToId(remoteId.value)
+    }
+  }
+}
+
+function hideSuggestionsDelayed(): void {
+  window.setTimeout(() => {
+    showSuggestions.value = false
+  }, 150)
+}
+
 async function copyDeviceId(): Promise<void> {
   if (!store.device?.device_id) return
   try {
@@ -122,9 +217,11 @@ async function connectToId(targetId: string, pwd?: string): Promise<void> {
     statusError.value = 'El runtime nativo Tauri no está activo en esta vista previa.'
     return
   }
+  const clean = targetId.replace(/\D/g, '')
   try {
-    const sessionId = await requestRemoteSession(targetId, pwd)
-    statusMessage.value = `Solicitud enviada a ${formatId(targetId)} (sesión ${sessionId.slice(0, 8)}…).`
+    const sessionId = await requestRemoteSession(clean || targetId, pwd)
+    store.recordRecentHost(clean || targetId)
+    statusMessage.value = `Solicitud enviada a ${formatId(clean || targetId)} (sesión ${sessionId.slice(0, 8)}…).`
   } catch (err) {
     statusError.value = err instanceof Error ? err.message : String(err)
   }
@@ -261,13 +358,57 @@ async function handleReject(): Promise<void> {
         </q-tooltip>
       </q-icon>
 
-      <input
-        v-model="remoteId"
-        type="text"
-        class="col address-input mono-id"
-        placeholder="Introduce el ID remoto (9 dígitos)..."
-        @keyup.enter="connectToId(remoteId)"
-      />
+      <div class="col relative-position">
+        <input
+          v-model="remoteId"
+          type="text"
+          class="full-width address-input mono-id"
+          placeholder="Introduce el ID remoto (9 dígitos)..."
+          @focus="showSuggestions = true"
+          @blur="hideSuggestionsDelayed"
+          @input="
+            () => {
+              showSuggestions = true
+              activeSuggestionIdx = -1
+            }
+          "
+          @keydown="onAddressKeydown"
+        />
+
+        <div
+          v-if="showSuggestions && addressSuggestions.length > 0"
+          class="autocomplete-menu shadow-6"
+          :class="$q.dark.isActive ? 'autocomplete-dark' : 'autocomplete-light'"
+        >
+          <div
+            v-for="(item, idx) in addressSuggestions"
+            :key="item.device_id"
+            class="autocomplete-item row items-center no-wrap q-px-sm q-py-xs cursor-pointer"
+            :class="{ 'autocomplete-item--active': idx === activeSuggestionIdx }"
+            @mousedown.prevent="selectSuggestion(item)"
+          >
+            <img
+              v-if="item.thumbnail"
+              :src="item.thumbnail"
+              alt=""
+              class="autocomplete-thumb q-mr-sm"
+            />
+            <div v-else class="autocomplete-thumb autocomplete-thumb--empty flex flex-center q-mr-sm">
+              <q-icon name="desktop_windows" size="16px" color="grey-5" />
+            </div>
+            <div class="col ellipsis">
+              <div class="text-body2 text-weight-medium ellipsis">
+                {{ item.custom_name || formatId(item.device_id) }}
+              </div>
+              <div class="text-caption text-grey mono-id">
+                {{ formatId(item.device_id) }}
+                <span class="q-ml-xs">· {{ item.source === 'saved' ? 'Guardado' : 'Reciente' }}</span>
+              </div>
+            </div>
+            <q-icon name="arrow_forward" size="16px" color="primary" />
+          </div>
+        </div>
+      </div>
 
       <q-btn
         flat
@@ -483,14 +624,130 @@ async function handleReject(): Promise<void> {
         />
       </q-card>
 
-      <!-- Estado: sesiones recientes vacías -->
-      <q-card v-else-if="activeTab === 'recent'" flat bordered class="q-pa-xl text-center">
-        <q-icon name="history" size="48px" color="grey-6" />
-        <div class="text-subtitle1 q-mt-sm">Sin sesiones recientes</div>
-        <div class="text-body2 text-grey">
-          Las conexiones realizadas se mostrarán aquí para reconectar en un clic.
+      <!-- Estado: sesiones recientes con miniaturas (funciona sin iniciar sesión) -->
+      <template v-else-if="activeTab === 'recent'">
+        <q-card v-if="store.recentHosts.length === 0" flat bordered class="q-pa-xl text-center">
+          <q-icon name="history" size="48px" color="grey-6" />
+          <div class="text-subtitle1 q-mt-sm">Sin sesiones recientes</div>
+          <div class="text-body2 text-grey">
+            Las conexiones realizadas aparecerán aquí con su miniatura para reconectar en un clic.
+          </div>
+        </q-card>
+
+        <div v-else-if="viewMode === 'grid'" class="row q-col-gutter-md">
+          <div
+            v-for="rec in store.recentHosts"
+            :key="rec.device_id"
+            class="col-12 col-sm-6 col-md-4 col-lg-3"
+          >
+            <q-card flat bordered class="device-card">
+              <div
+                class="recent-thumb-wrap cursor-pointer relative-position"
+                @click="connectToId(rec.device_id)"
+              >
+                <img
+                  v-if="rec.thumbnail"
+                  :src="rec.thumbnail"
+                  :alt="rec.custom_name || formatId(rec.device_id)"
+                  class="recent-thumb-img"
+                />
+                <div v-else class="device-banner flex flex-center">
+                  <q-icon name="desktop_windows" size="34px" color="white" style="opacity: 0.75" />
+                </div>
+                <q-badge
+                  color="dark"
+                  class="absolute-top-left q-ma-xs"
+                  :label="formatRelativeTime(rec.last_connected_at)"
+                />
+              </div>
+
+              <q-card-section class="row items-center justify-between q-py-sm">
+                <div class="cursor-pointer col ellipsis" @click="connectToId(rec.device_id)">
+                  <div class="text-subtitle2 text-weight-bold ellipsis">
+                    {{ rec.custom_name || formatId(rec.device_id) }}
+                  </div>
+                  <div class="text-caption text-grey mono-id">{{ formatId(rec.device_id) }}</div>
+                </div>
+
+                <q-btn flat dense round size="sm" icon="more_vert">
+                  <q-menu auto-close>
+                    <q-list dense style="min-width: 175px">
+                      <q-item clickable @click="connectToId(rec.device_id)">
+                        <q-item-section avatar><q-icon name="play_arrow" size="18px" /></q-item-section>
+                        <q-item-section>Conectar</q-item-section>
+                      </q-item>
+                      <q-item clickable @click="openPasswordConnect(rec.device_id)">
+                        <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
+                        <q-item-section>Conectar con contraseña</q-item-section>
+                      </q-item>
+                      <q-item
+                        clickable
+                        @click="
+                          () => {
+                            remoteId = rec.device_id
+                            openAddDeviceDialog()
+                          }
+                        "
+                      >
+                        <q-item-section avatar><q-icon name="bookmark_add" size="18px" /></q-item-section>
+                        <q-item-section>Guardar en cuenta</q-item-section>
+                      </q-item>
+                      <q-separator />
+                      <q-item clickable @click="store.removeRecentHost(rec.device_id)">
+                        <q-item-section avatar
+                          ><q-icon name="delete" size="18px" color="negative"
+                        /></q-item-section>
+                        <q-item-section class="text-negative">Quitar de recientes</q-item-section>
+                      </q-item>
+                    </q-list>
+                  </q-menu>
+                </q-btn>
+              </q-card-section>
+            </q-card>
+          </div>
         </div>
-      </q-card>
+
+        <q-list v-else bordered separator class="rounded-borders">
+          <q-item v-for="rec in store.recentHosts" :key="rec.device_id" clickable>
+            <q-item-section avatar>
+              <img v-if="rec.thumbnail" :src="rec.thumbnail" alt="" class="autocomplete-thumb" />
+              <div v-else class="autocomplete-thumb autocomplete-thumb--empty flex flex-center">
+                <q-icon name="desktop_windows" size="16px" color="grey-5" />
+              </div>
+            </q-item-section>
+            <q-item-section @click="connectToId(rec.device_id)">
+              <q-item-label class="text-weight-medium">
+                {{ rec.custom_name || formatId(rec.device_id) }}
+              </q-item-label>
+              <q-item-label caption class="mono-id">
+                {{ formatId(rec.device_id) }} · {{ formatRelativeTime(rec.last_connected_at) }}
+              </q-item-label>
+            </q-item-section>
+            <q-item-section side>
+              <div class="row q-gutter-xs">
+                <q-btn
+                  flat
+                  dense
+                  round
+                  size="sm"
+                  icon="delete"
+                  color="negative"
+                  @click.stop="store.removeRecentHost(rec.device_id)"
+                />
+                <q-btn
+                  unelevated
+                  dense
+                  no-caps
+                  size="sm"
+                  color="primary"
+                  label="Conectar"
+                  @click.stop="connectToId(rec.device_id)"
+                />
+              </div>
+            </q-item-section>
+          </q-item>
+        </q-list>
+      </template>
 
       <!-- Estado: cuenta iniciada pero sin dispositivos -->
       <q-card
@@ -725,5 +982,49 @@ async function handleReject(): Promise<void> {
 .device-banner {
   height: 92px;
   background: linear-gradient(135deg, #14532d 0%, #16a34a 55%, #2563eb 100%);
+}
+.recent-thumb-wrap {
+  height: 120px;
+  background: #0d1117;
+  overflow: hidden;
+}
+.recent-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.autocomplete-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 200;
+  border-radius: 0 0 8px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-top: none;
+  overflow: hidden;
+}
+.autocomplete-dark {
+  background: #141923;
+  color: #f3f4f6;
+}
+.autocomplete-light {
+  background: #ffffff;
+  color: #111827;
+}
+.autocomplete-item:hover,
+.autocomplete-item--active {
+  background: rgba(22, 163, 74, 0.16);
+}
+.autocomplete-thumb {
+  width: 44px;
+  height: 28px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.autocomplete-thumb--empty {
+  background: rgba(148, 163, 184, 0.14);
 }
 </style>
