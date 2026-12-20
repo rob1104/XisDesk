@@ -76,3 +76,6 @@ expect_used = "deny"
 panic = "deny"
 todo = "warn"
 unimplemented = "warn"
+
+[profile.dev]
+debug = "line-tables-only"

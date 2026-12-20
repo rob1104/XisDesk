@@ -31,3 +31,6 @@ xisdesk-platform-windows = { path = "../../../crates/platform-windows" }
 xisdesk-protocol = { path = "../../../crates/protocol" }
 xisdesk-security = { path = "../../../crates/security" }
 xisdesk-session = { path = "../../../crates/session" }
+
+[profile.dev]
+debug = "line-tables-only"
