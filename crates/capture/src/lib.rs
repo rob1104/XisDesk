@@ -7,8 +7,8 @@ pub use jpeg_codec::{
     encode_raw_frame_hq_jpeg, encode_raw_frame_to_jpeg, fast_frame_hash, pack_relay_video_packet,
     split_video_into_chunks, unpack_relay_video_packet, SessionControlCommand,
     VideoFrameReassembler, ALL_MONITORS_ID, MAX_UDP_JPEG_PACKET_LEN, RELAY_MSG_CHAT,
-    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
-    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 
 use serde::{Deserialize, Serialize};

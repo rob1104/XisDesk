@@ -89,9 +89,9 @@ const monitorOptions = computed(() => {
 })
 
 const qualityOptions = [
-  { label: 'Baja (960p)', value: 'low' },
-  { label: 'Balanceada (720p+)', value: 'balanced' },
-  { label: 'Alta (1600p)', value: 'high' },
+  { label: 'Baja (1024p)', value: 'low' },
+  { label: 'Balanceada (1440p)', value: 'balanced' },
+  { label: 'Alta (Full HD)', value: 'high' },
   { label: 'Nativa (máxima)', value: 'native' },
 ]
 
@@ -206,8 +206,8 @@ async function handlePasteEvent(e: ClipboardEvent): Promise<void> {
         type: 'positive',
         message:
           list.length === 1
-            ? `Archivo "${list[0]?.name}" pegado y enviado a Descargas/XisDesk.`
-            : `${list.length} archivos pegados y enviados a Descargas/XisDesk.`,
+            ? `Archivo "${list[0]?.name}" pegado y enviado a Escritorio.`
+            : `${list.length} archivos pegados y enviados a Escritorio.`,
       })
     } catch (err) {
       $q.notify({ type: 'negative', message: err instanceof Error ? err.message : String(err) })
@@ -250,8 +250,8 @@ onMounted(async () => {
             type: 'positive',
             message:
               paths.length === 1
-                ? 'Archivo enviado a Descargas/XisDesk.'
-                : `${paths.length} archivos enviados a Descargas/XisDesk.`,
+                ? 'Archivo enviado a Escritorio.'
+                : `${paths.length} archivos enviados a Escritorio.`,
           })
         } catch (err) {
           $q.notify({
@@ -337,12 +337,12 @@ async function handleSelectMonitor(id: number): Promise<void> {
 async function applyQuality(): Promise<void> {
   const settings =
     qualityPreset.value === 'low'
-      ? { maxWidth: 960, jpegQuality: 55 }
+      ? { maxWidth: 1024, jpegQuality: 70 }
       : qualityPreset.value === 'balanced'
-        ? { maxWidth: 1280, jpegQuality: 68 }
+        ? { maxWidth: 1440, jpegQuality: 78 }
         : qualityPreset.value === 'native'
           ? { maxWidth: 0, jpegQuality: 88 }
-          : { maxWidth: 1600, jpegQuality: 74 }
+          : { maxWidth: 1920, jpegQuality: 86 }
   try {
     await setStreamQuality(settings.maxWidth, settings.jpegQuality, targetFps.value)
   } catch (err) {
@@ -398,8 +398,8 @@ async function handleDropFiles(e: DragEvent): Promise<void> {
       type: 'positive',
       message:
         list.length === 1
-          ? `Archivo "${list[0]?.name}" enviado a Descargas/XisDesk.`
-          : `${list.length} archivos enviados a Descargas/XisDesk.`,
+          ? `Archivo "${list[0]?.name}" enviado a Escritorio.`
+          : `${list.length} archivos enviados a Escritorio.`,
     })
   } catch (err) {
     $q.notify({ type: 'negative', message: err instanceof Error ? err.message : String(err) })
@@ -793,7 +793,7 @@ function isMyMessage(msg: ChatMessage): boolean {
           {{
             sendingDropped
               ? 'Enviando archivo al equipo remoto…'
-              : 'Suelta aquí para enviar el archivo a Descargas/XisDesk'
+              : 'Suelta aquí para enviar el archivo a Escritorio'
           }}
         </div>
       </div>

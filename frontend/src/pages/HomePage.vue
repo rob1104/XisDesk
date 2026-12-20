@@ -287,17 +287,6 @@ async function connectToId(targetId: string, pwd?: string): Promise<void> {
   }
 }
 
-function openPasswordConnect(targetId?: string): void {
-  const id = (targetId ?? remoteId.value).trim()
-  if (!id) {
-    statusError.value = 'Introduce un ID remoto primero.'
-    return
-  }
-  pendingConnectTarget.value = id
-  connectPassword.value = ''
-  passwordDialogOpen.value = true
-}
-
 async function submitPasswordConnect(): Promise<void> {
   const target = pendingConnectTarget.value
   const pwd = connectPassword.value
@@ -763,10 +752,6 @@ async function handleHostDisconnect(): Promise<void> {
                         <q-item-section avatar><q-icon name="play_arrow" size="18px" /></q-item-section>
                         <q-item-section>Conectar</q-item-section>
                       </q-item>
-                      <q-item clickable @click="openPasswordConnect(rec.device_id)">
-                        <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
-                        <q-item-section>Conectar con contraseña</q-item-section>
-                      </q-item>
                       <q-item
                         clickable
                         @click="
@@ -890,10 +875,6 @@ async function handleHostDisconnect(): Promise<void> {
                     <q-item clickable @click="connectToId(dev.device_id)">
                       <q-item-section avatar><q-icon name="play_arrow" size="18px" /></q-item-section>
                       <q-item-section>Conectar</q-item-section>
-                    </q-item>
-                    <q-item clickable @click="openPasswordConnect(dev.device_id)">
-                      <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
-                      <q-item-section>Conectar con contraseña</q-item-section>
                     </q-item>
                     <q-item clickable @click="openEditDeviceDialog(dev)">
                       <q-item-section avatar><q-icon name="edit" size="18px" /></q-item-section>

@@ -19,6 +19,7 @@ pub const RELAY_MSG_CLIPBOARD_TEXT: u8 = 0x14;
 pub const RELAY_MSG_FILE_MSG: u8 = 0x15;
 pub const RELAY_MSG_VIDEO_CHUNK: u8 = 0x16;
 pub const RELAY_MSG_CHAT: u8 = 0x17;
+pub const RELAY_MSG_FILE_BIN_CHUNK: u8 = 0x18;
 
 /// ID virtual para capturar todos los monitores combinados (escritorio virtual completo).
 pub const ALL_MONITORS_ID: u32 = 999;
@@ -82,22 +83,23 @@ pub fn encode_raw_frame_hq_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -
 
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut rgb = vec![0u8; w * h * 3];
     for y in 0..h {
         let row = &frame.data[y * frame.stride..y * frame.stride + w * 4];
+        let dst_row = &mut rgb[y * w * 3..(y + 1) * w * 3];
         match frame.format {
             PixelFormat::Bgra8 => {
-                for px in row.chunks_exact(4) {
-                    rgb.push(px[2]); // R
-                    rgb.push(px[1]); // G
-                    rgb.push(px[0]); // B
+                for (px, out) in row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    out[0] = px[2]; // R
+                    out[1] = px[1]; // G
+                    out[2] = px[0]; // B
                 }
             }
             PixelFormat::Rgba8 => {
-                for px in row.chunks_exact(4) {
-                    rgb.push(px[0]); // R
-                    rgb.push(px[1]); // G
-                    rgb.push(px[2]); // B
+                for (px, out) in row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    out[0] = px[0]; // R
+                    out[1] = px[1]; // G
+                    out[2] = px[2]; // B
                 }
             }
         }
@@ -109,8 +111,8 @@ pub fn encode_raw_frame_hq_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -
     let resized = if max_width > 0 && frame.width > max_width {
         let new_h = ((u64::from(frame.height) * u64::from(max_width)) / u64::from(frame.width))
             .max(1) as u32;
-        // Nearest es ~8x más rápido que Triangle y mantiene el texto de escritorio más nítido.
-        image::imageops::resize(&img, max_width, new_h, FilterType::Nearest)
+        // Triangle (bilineal) evita el texto pixelado/borroso que produce Nearest al reducir.
+        image::imageops::resize(&img, max_width, new_h, FilterType::Triangle)
     } else {
         img
     };

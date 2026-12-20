@@ -22,8 +22,8 @@ use uuid::Uuid;
 use xisdesk_capture::{
     encode_raw_frame_hq_jpeg, fast_frame_hash, split_video_into_chunks, unpack_relay_video_packet,
     CaptureBackend, MonitorInfo, SessionControlCommand, VideoFrameReassembler, RELAY_MSG_CHAT,
-    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
-    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -35,7 +35,8 @@ use xisdesk_security::sha256_hex;
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 0; // 0 = resolución nativa completa
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_FPS: u8 = 30;
-const UDP_FILE_CHUNK_SIZE: usize = 32_000;
+const UDP_FILE_CHUNK_SIZE: usize = 48_000; // Binario crudo sin expansión JSON
+const FILE_BIN_HEADER_LEN: usize = 25; // [tag:1][transfer_id:16][offset:8]
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteFrameEvent {
@@ -121,18 +122,56 @@ fn save_received_file(
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     let safe_rel = sanitize_relative_path(relative_path).map_err(|e| e.to_string())?;
+    // Guardar directamente en el Escritorio visible (como AnyDesk al soltar en pantalla).
     let base_dir = app
         .path()
-        .download_dir()
+        .desktop_dir()
+        .or_else(|_| app.path().download_dir())
         .or_else(|_| app.path().app_data_dir())
-        .map_err(|e| format!("no se pudo resolver carpeta de descargas: {e}"))?
-        .join("XisDesk");
+        .map_err(|e| format!("no se pudo resolver carpeta destino (Escritorio/Descargas): {e}"))?;
     let target = base_dir.join(safe_rel);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
     Ok(target)
+}
+
+fn handle_incoming_file_bin_chunk(
+    app: &AppHandle,
+    pending: &mut HashMap<Uuid, PendingFile>,
+    packet: &[u8],
+) {
+    if packet.len() < FILE_BIN_HEADER_LEN || packet[0] != RELAY_MSG_FILE_BIN_CHUNK {
+        return;
+    }
+    let Ok(id_bytes) = <[u8; 16]>::try_from(&packet[1..17]) else {
+        return;
+    };
+    let transfer_id = Uuid::from_bytes(id_bytes);
+    let Ok(off_bytes) = <[u8; 8]>::try_from(&packet[17..25]) else {
+        return;
+    };
+    let offset = u64::from_be_bytes(off_bytes);
+    let data = &packet[FILE_BIN_HEADER_LEN..];
+
+    if let Some(entry) = pending.get_mut(&transfer_id) {
+        if let Ok(progress) = entry.receiver.push_chunk(offset, data) {
+            let _ = app.emit(
+                "file-transfer-progress",
+                FileTransferProgressEvent {
+                    transfer_id: transfer_id.to_string(),
+                    file_name: entry.relative_path.clone(),
+                    direction: "receive".to_string(),
+                    bytes_transferred: progress.bytes_transferred,
+                    total_bytes: progress.total_bytes,
+                    percent: progress.percent,
+                    status: "in_progress".to_string(),
+                    detail: None,
+                },
+            );
+        }
+    }
 }
 
 fn handle_incoming_file_msg(
@@ -632,6 +671,9 @@ fn spawn_host_loops(
                                 handle_incoming_file_msg(&app_rx, &mut pending_files, msg);
                             }
                         }
+                        RELAY_MSG_FILE_BIN_CHUNK => {
+                            handle_incoming_file_bin_chunk(&app_rx, &mut pending_files, &packet);
+                        }
                         _ => {}
                     }
                 }
@@ -728,6 +770,9 @@ fn spawn_controller_loop(
                             {
                                 handle_incoming_file_msg(&app, &mut pending_files, msg);
                             }
+                        }
+                        RELAY_MSG_FILE_BIN_CHUNK => {
+                            handle_incoming_file_bin_chunk(&app, &mut pending_files, &packet);
                         }
                         _ => {}
                     }
@@ -829,15 +874,18 @@ pub async fn send_file_bytes_via_relay(
         .map_err(|e| e.to_string())?;
 
     let mut offset = 0usize;
+    let id_bytes = transfer_id.as_bytes();
     while offset < data.len() {
         let end = (offset + UDP_FILE_CHUNK_SIZE).min(data.len());
-        let chunk = FileTransferMessage::Chunk {
-            transfer_id,
-            offset: offset as u64,
-            data: data[offset..end].to_vec(),
-        };
+        let slice = &data[offset..end];
+        let mut packet = Vec::with_capacity(FILE_BIN_HEADER_LEN + slice.len());
+        packet.push(RELAY_MSG_FILE_BIN_CHUNK);
+        packet.extend_from_slice(id_bytes);
+        packet.extend_from_slice(&(offset as u64).to_be_bytes());
+        packet.extend_from_slice(slice);
+
         relay
-            .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &chunk)?)
+            .send_opaque(&packet)
             .await
             .map_err(|e| e.to_string())?;
 

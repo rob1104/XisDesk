@@ -151,7 +151,7 @@ function formatBytes(bytes: number): string {
     <div class="text-body2 text-grey q-mb-lg">
       Envía y recibe archivos desde cualquiera de los dos equipos con verificación
       <strong>SHA-256</strong>. Los archivos recibidos se guardan en
-      <code>Descargas/XisDesk</code>.
+      <code>Escritorio</code>.
     </div>
 
     <!-- Zona de arrastrar y soltar / selector nativo -->
