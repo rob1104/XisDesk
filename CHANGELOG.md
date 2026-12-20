@@ -11,7 +11,10 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 - Backends nativos Win32 (`#[cfg(windows)]` con `windows` 0.58) en `crates/platform-windows`: `win_input.rs` (`SendInput` real para mouse, rueda, teclado y atajos) y `win_capture.rs` (`EnumDisplayMonitors` + captura BGRA8 `BitBlt` inicial).
 - Codificador JPEG en Rust puro (`crates/capture/src/jpeg_codec.rs`) ajustado a `<= 60 KB` para transmisión directa por `servers/relay` UDP sin dependencias C++.
 - Bucle completo Host/Controlador en `apps/desktop/src-tauri/src/session_runner.rs` (captura + JPEG + `SendInput` en Host; recepción de frames + eventos de mouse/rueda/atajos en Controlador).
-- Interfaz en vivo en `HomePage.vue` (IP de servidor LAN, conectar, aceptar/rechazar entrante) y `RemoteSessionPage.vue` (renderizado de frames reales, control de mouse/rueda/atajos y desconexión).
+- Interfaz rediseñada estilo **AnyDesk + RustDesk** con identidad propia **XisDesk** (`MainLayout.vue` con barra superior compacta y diálogos de cuenta/servidor; `HomePage.vue` con barra de dirección remota, hero de puesto de trabajo, pestañas **Dispositivos** / **Favoritos** / **Sesiones recientes**, grupos, renombrado y vista cuadrícula/lista).
+- Hashing seguro **Argon2id** (`hash_password` / `verify_password`) en `xisdesk-security`.
+- Cuentas de usuario y dispositivos guardados con nombre personalizado y grupos en `servers/identity/src/accounts.rs` (`POST /v1/accounts/register`, `POST /v1/accounts/login`, `GET/PUT/DELETE /v1/accounts/me/devices`), persistidos en `xisdesk_accounts.json`.
+- Contraseña de acceso desatendido (**Argon2id**) en `SecurityPage.vue` y verificación automática en el host Tauri 2 (`IncomingSession`).
 
 ## [0.8.0-phase8] — 2026-12-19
 

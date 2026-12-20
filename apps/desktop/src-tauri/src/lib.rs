@@ -2,11 +2,11 @@
 
 mod session_runner;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -14,10 +14,11 @@ use xisdesk_core::{AppConfig, BrandConfig, SystemInfo};
 use xisdesk_device::{normalize_device_id, DeviceIdentity};
 use xisdesk_input::InputEvent;
 use xisdesk_network::{
-    DevicePublicRecord, IdentityClient, RegisterDevicePayload, SignalingClient,
+    AccountAuthResponse, DevicePublicRecord, IdentityClient, RegisterDevicePayload,
+    SavedDeviceRecord, SignalingClient, UpsertSavedDevicePayload,
 };
 use xisdesk_protocol::{SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
-use xisdesk_security::{generate_nonce_hex, DeviceKeypair};
+use xisdesk_security::{generate_nonce_hex, hash_password, verify_password, DeviceKeypair};
 
 use crate::session_runner::{
     send_input_via_relay, start_relay_session, ActiveSession, SessionStatusEvent,
@@ -35,11 +36,47 @@ struct SessionRejectedEvent {
     reason: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredUnattendedAuth {
+    password_hash: Option<String>,
+    allow_interactive: bool,
+}
+
+impl StoredUnattendedAuth {
+    fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or(Self {
+                password_hash: None,
+                allow_interactive: true,
+            })
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UnattendedSecurityStatus {
+    password_configured: bool,
+    allow_interactive: bool,
+}
+
 pub struct AppState {
     pub brand: BrandConfig,
     pub config: AppConfig,
     pub identity: Mutex<DeviceIdentity>,
     pub keypair: DeviceKeypair,
+    pub unattended_auth: Mutex<StoredUnattendedAuth>,
+    pub unattended_auth_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
     pub active_session: AsyncMutex<Option<ActiveSession>>,
 }
@@ -74,6 +111,60 @@ fn validate_remote_id(remote_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn get_unattended_security_status(
+    state: State<'_, AppState>,
+) -> Result<UnattendedSecurityStatus, String> {
+    let guard = state
+        .unattended_auth
+        .lock()
+        .map_err(|_| "no se pudo leer configuración de seguridad".to_string())?;
+    Ok(UnattendedSecurityStatus {
+        password_configured: guard.password_hash.is_some(),
+        allow_interactive: guard.allow_interactive,
+    })
+}
+
+#[tauri::command]
+fn set_unattended_password(
+    state: State<'_, AppState>,
+    password: String,
+    allow_interactive: bool,
+) -> Result<UnattendedSecurityStatus, String> {
+    if password.len() < 6 {
+        return Err("la contraseña de acceso desatendido debe tener al menos 6 caracteres".to_string());
+    }
+    let hash = hash_password(&password).map_err(|e| e.to_string())?;
+    let mut guard = state
+        .unattended_auth
+        .lock()
+        .map_err(|_| "no se pudo actualizar configuración de seguridad".to_string())?;
+    guard.password_hash = Some(hash);
+    guard.allow_interactive = allow_interactive;
+    guard.save(&state.unattended_auth_path)?;
+    Ok(UnattendedSecurityStatus {
+        password_configured: true,
+        allow_interactive,
+    })
+}
+
+#[tauri::command]
+fn clear_unattended_password(
+    state: State<'_, AppState>,
+) -> Result<UnattendedSecurityStatus, String> {
+    let mut guard = state
+        .unattended_auth
+        .lock()
+        .map_err(|_| "no se pudo actualizar configuración de seguridad".to_string())?;
+    guard.password_hash = None;
+    guard.allow_interactive = true;
+    guard.save(&state.unattended_auth_path)?;
+    Ok(UnattendedSecurityStatus {
+        password_configured: false,
+        allow_interactive: true,
+    })
+}
+
+#[tauri::command]
 async fn register_device_online(
     state: State<'_, AppState>,
     identity_url: Option<String>,
@@ -105,6 +196,91 @@ async fn register_device_online(
         .register_device(&payload)
         .await
         .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn account_register(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    email: String,
+    display_name: String,
+    password: String,
+) -> Result<AccountAuthResponse, String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    IdentityClient::new(url)
+        .account_register(&email, &display_name, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn account_login(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    email: String,
+    password: String,
+) -> Result<AccountAuthResponse, String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    IdentityClient::new(url)
+        .account_login(&email, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn account_list_devices(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    token: String,
+) -> Result<Vec<SavedDeviceRecord>, String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    IdentityClient::new(url)
+        .list_saved_devices(&token)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn account_upsert_device(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    token: String,
+    device_id: String,
+    custom_name: String,
+    group_name: String,
+    favorite: bool,
+    notes: String,
+) -> Result<SavedDeviceRecord, String> {
+    let normalized = normalize_device_id(&device_id).map_err(|e| e.to_string())?;
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    IdentityClient::new(url)
+        .upsert_saved_device(
+            &token,
+            &normalized,
+            &UpsertSavedDevicePayload {
+                custom_name,
+                group_name,
+                favorite,
+                notes,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn account_delete_device(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    token: String,
+    device_id: String,
+) -> Result<(), String> {
+    let normalized = normalize_device_id(&device_id).map_err(|e| e.to_string())?;
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    IdentityClient::new(url)
+        .delete_saved_device(&token, &normalized)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -179,8 +355,61 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
         SignalingMessage::IncomingSession {
             session_id,
             controller_device_id,
+            password,
             ..
         } => {
+            let state = app.state::<AppState>();
+            let (hash_opt, allow_interactive, host_device_id) = {
+                let auth = state.unattended_auth.lock().ok();
+                let id = state
+                    .identity
+                    .lock()
+                    .ok()
+                    .map(|g| g.device_id.clone())
+                    .unwrap_or_default();
+                (
+                    auth.as_ref().and_then(|a| a.password_hash.clone()),
+                    auth.as_ref().map(|a| a.allow_interactive).unwrap_or(true),
+                    id,
+                )
+            };
+
+            if let (Some(stored_hash), Some(incoming_pwd)) = (hash_opt, password.as_deref()) {
+                if verify_password(incoming_pwd, &stored_hash) {
+                    if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
+                        let _ = tx.send(SignalingMessage::SessionAccept {
+                            session_id,
+                            host_device_id,
+                            host_candidates: vec![],
+                        });
+                        tracing::info!(
+                            session_id = %session_id,
+                            from = %controller_device_id,
+                            "sesión desatendida autorizada mediante contraseña Argon2id"
+                        );
+                        return;
+                    }
+                } else {
+                    if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
+                        let _ = tx.send(SignalingMessage::SessionReject {
+                            session_id,
+                            reason: "contraseña de acceso desatendido incorrecta".to_string(),
+                        });
+                    }
+                    return;
+                }
+            }
+
+            if !allow_interactive {
+                if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
+                    let _ = tx.send(SignalingMessage::SessionReject {
+                        session_id,
+                        reason: "este equipo solo permite conexiones con contraseña".to_string(),
+                    });
+                }
+                return;
+            }
+
             let _ = app.emit(
                 "signaling-incoming-session",
                 IncomingSessionEvent {
@@ -247,6 +476,7 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
 async fn request_remote_session(
     state: State<'_, AppState>,
     target_device_id: String,
+    password: Option<String>,
 ) -> Result<String, String> {
     let target = normalize_device_id(&target_device_id).map_err(|err| err.to_string())?;
     let controller_device_id = {
@@ -273,6 +503,7 @@ async fn request_remote_session(
         candidates: vec![],
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
+        password: password.filter(|p| !p.is_empty()),
     })
     .map_err(|_| "no se pudo enviar la solicitud de sesión".to_string())?;
 
@@ -355,20 +586,12 @@ async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
-fn identity_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn config_file(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_config_dir()
         .map_err(|err| format!("no se pudo resolver el directorio de configuración: {err}"))?;
-    Ok(dir.join("device_identity.json"))
-}
-
-fn keypair_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("no se pudo resolver el directorio de configuración: {err}"))?;
-    Ok(dir.join("device_keypair.hex"))
+    Ok(dir.join(filename))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -384,12 +607,14 @@ pub fn run() {
         .setup(|app| {
             let brand = BrandConfig::default();
             let config = AppConfig::from_env().unwrap_or_default();
-            let path = identity_path(app.handle())?;
-            let identity = DeviceIdentity::load_or_create(&path)
+            let id_path = config_file(app.handle(), "device_identity.json")?;
+            let identity = DeviceIdentity::load_or_create(&id_path)
                 .map_err(|err| format!("error al inicializar identidad de dispositivo: {err}"))?;
-            let kp_path = keypair_path(app.handle())?;
+            let kp_path = config_file(app.handle(), "device_keypair.hex")?;
             let keypair = DeviceKeypair::load_or_create(&kp_path)
                 .map_err(|err| format!("error al inicializar clave del dispositivo: {err}"))?;
+            let auth_path = config_file(app.handle(), "unattended_auth.json")?;
+            let unattended_auth = StoredUnattendedAuth::load(&auth_path);
 
             tracing::info!(
                 product = %brand.product_name,
@@ -403,6 +628,8 @@ pub fn run() {
                 config,
                 identity: Mutex::new(identity),
                 keypair,
+                unattended_auth: Mutex::new(unattended_auth),
+                unattended_auth_path: auth_path,
                 signaling_tx: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
             });
@@ -414,7 +641,15 @@ pub fn run() {
             get_system_info,
             get_service_endpoints,
             validate_remote_id,
+            get_unattended_security_status,
+            set_unattended_password,
+            clear_unattended_password,
             register_device_online,
+            account_register,
+            account_login,
+            account_list_devices,
+            account_upsert_device,
+            account_delete_device,
             connect_signaling,
             request_remote_session,
             accept_incoming_session,

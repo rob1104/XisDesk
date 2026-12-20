@@ -6,7 +6,10 @@ pub mod signaling_client;
 
 use std::net::SocketAddr;
 
-pub use identity_client::{DevicePublicRecord, IdentityClient, IssuedToken, RegisterDevicePayload};
+pub use identity_client::{
+    AccountAuthResponse, AccountPublic, DevicePublicRecord, IdentityClient, IssuedToken,
+    RegisterDevicePayload, SavedDeviceRecord, UpsertSavedDevicePayload,
+};
 pub use relay_client::RelayClient;
 pub use signaling_client::SignalingClient;
 

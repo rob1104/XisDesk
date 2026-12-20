@@ -44,6 +44,8 @@ pub enum SignalingMessage {
         candidates: Vec<CandidateInfo>,
         protocol_major: u8,
         protocol_minor: u8,
+        #[serde(default)]
+        password: Option<String>,
     },
     /// Notificación de sesión entrante enviada por el servidor al host.
     IncomingSession {
@@ -53,6 +55,8 @@ pub enum SignalingMessage {
         nonce_hex: String,
         timestamp_unix: i64,
         controller_candidates: Vec<CandidateInfo>,
+        #[serde(default)]
+        password: Option<String>,
     },
     /// Aceptación de sesión por el host.
     SessionAccept {
@@ -169,6 +173,7 @@ mod tests {
             }],
             protocol_major: 1,
             protocol_minor: 0,
+            password: None,
         };
         let raw = serde_json::to_string(&msg)?;
         let decoded: SignalingMessage = serde_json::from_str(&raw)?;

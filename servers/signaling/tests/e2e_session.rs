@@ -97,6 +97,7 @@ async fn real_e2e_identity_signaling_and_blind_relay() -> Result<(), Box<dyn std
             candidates: vec![],
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
+            password: None,
         })
         .await?;
 

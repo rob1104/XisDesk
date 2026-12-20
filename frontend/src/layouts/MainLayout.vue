@@ -1,99 +1,340 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { useQuasar } from 'quasar'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../stores/appStore'
 import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
 const route = useRoute()
+const router = useRouter()
 const store = useAppStore()
-const leftDrawerOpen = ref(true)
 
-const navItems = [
-  { label: 'Inicio', icon: 'home', to: '/' },
-  { label: 'Conexión remota', icon: 'desktop_windows', to: '/remote' },
-  { label: 'Mis dispositivos', icon: 'devices', to: '/devices' },
-  { label: 'Contactos', icon: 'contacts', to: '/contacts' },
-  { label: 'Sesiones recientes', icon: 'history', to: '/recent' },
-  { label: 'Transferencia de archivos', icon: 'folder_copy', to: '/files' },
-  { label: 'Configuración', icon: 'settings', to: '/settings' },
-  { label: 'Seguridad', icon: 'shield', to: '/security' },
-  { label: 'Información del sistema', icon: 'info', to: '/system' },
-]
+// Diálogo de cuenta (Iniciar sesión / Crear cuenta)
+const authMode = ref<'login' | 'register'>('login')
+const authEmail = ref('')
+const authName = ref('')
+const authPassword = ref('')
+const authLoading = ref(false)
+const authError = ref<string | null>(null)
 
-const pageTitle = computed(() => String(route.meta.title ?? store.brand.product_name))
+// Diálogo de servidor LAN / privado
+const serverInput = ref(store.serverHost)
+const serverLoading = ref(false)
+const serverError = ref<string | null>(null)
+
+async function submitAuth(): Promise<void> {
+  authError.value = null
+  authLoading.value = true
+  try {
+    if (authMode.value === 'login') {
+      await store.login(authEmail.value, authPassword.value)
+      $q.notify({ type: 'positive', message: `Bienvenido, ${store.accountUser?.display_name}` })
+    } else {
+      await store.registerAccount(authEmail.value, authName.value, authPassword.value)
+      $q.notify({ type: 'positive', message: 'Cuenta creada e iniciada correctamente' })
+    }
+    authPassword.value = ''
+    store.accountDialogOpen = false
+  } catch (err) {
+    authError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    authLoading.value = false
+  }
+}
+
+function handleLogout(): void {
+  store.logout()
+  $q.notify({ type: 'info', message: 'Sesión cerrada' })
+}
+
+async function submitServerConnect(): Promise<void> {
+  serverError.value = null
+  serverLoading.value = true
+  try {
+    store.setServerHost(serverInput.value)
+    await store.connectToServer()
+    $q.notify({ type: 'positive', message: `Conectado a ${store.serverHost}` })
+    store.serverDialogOpen = false
+  } catch (err) {
+    serverError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    serverLoading.value = false
+  }
+}
 </script>
 
 <template>
-  <q-layout view="lHh Lpr lFf">
-    <q-header bordered :class="$q.dark.isActive ? 'bg-slate-900 text-grey-2' : 'bg-white text-grey-9'">
-      <q-toolbar>
-        <q-btn flat dense round icon="menu" aria-label="Menú" @click="leftDrawerOpen = !leftDrawerOpen" />
-        <q-toolbar-title class="text-weight-medium">
-          {{ pageTitle }}
-        </q-toolbar-title>
-
-        <q-chip
-          dense
-          :color="store.runtimeAvailable ? 'positive' : 'warning'"
-          text-color="white"
-          :icon="store.runtimeAvailable ? 'verified_user' : 'warning'"
-          class="q-mr-sm"
+  <q-layout view="hHh lpR fFf">
+    <!-- Barra superior compacta estilo AnyDesk con identidad propia XisDesk -->
+    <q-header
+      bordered
+      :class="$q.dark.isActive ? 'bg-dark-bar text-grey-2' : 'bg-white text-grey-9'"
+    >
+      <q-toolbar class="q-px-sm" style="min-height: 44px">
+        <div
+          class="row items-center q-gutter-xs cursor-pointer q-mr-md"
+          @click="router.push('/')"
         >
-          {{ store.runtimeAvailable ? 'Host Rust conectado' : 'Modo vista previa (sin Tauri)' }}
-        </q-chip>
+          <img :src="xisLogo" alt="XisDesk" width="24" height="24" style="object-fit: contain" />
+          <span class="text-subtitle2 text-weight-bold">{{ store.brand.product_name }}</span>
+        </div>
+
+        <q-btn
+          flat
+          dense
+          no-caps
+          size="sm"
+          icon="home"
+          label="Nueva conexión"
+          :class="route.path === '/' ? 'tab-pill-active' : 'text-grey'"
+          @click="router.push('/')"
+        />
+        <q-btn
+          flat
+          dense
+          no-caps
+          size="sm"
+          icon="desktop_windows"
+          label="Sesión remota"
+          class="q-ml-xs"
+          :class="route.path === '/remote' ? 'tab-pill-active' : 'text-grey'"
+          @click="router.push('/remote')"
+        />
+
+        <q-space />
+
+        <!-- Estado / acceso al servidor -->
+        <q-btn
+          flat
+          dense
+          no-caps
+          size="sm"
+          class="q-mr-xs"
+          @click="
+            () => {
+              serverInput = store.serverHost
+              serverError = null
+              store.serverDialogOpen = true
+            }
+          "
+        >
+          <q-icon
+            name="circle"
+            size="9px"
+            :color="store.onlineConnected ? 'positive' : 'warning'"
+            class="q-mr-xs"
+          />
+          <span class="text-caption">
+            {{ store.onlineConnected ? store.serverHost : 'Conectar servidor' }}
+          </span>
+        </q-btn>
+
+        <!-- Botón de cuenta -->
+        <q-btn
+          v-if="!store.accountUser"
+          flat
+          dense
+          no-caps
+          size="sm"
+          icon="account_circle"
+          label="Iniciar sesión"
+          class="q-mr-xs"
+          @click="
+            () => {
+              authError = null
+              store.accountDialogOpen = true
+            }
+          "
+        />
+        <q-btn-dropdown
+          v-else
+          flat
+          dense
+          no-caps
+          size="sm"
+          icon="account_circle"
+          :label="store.accountUser.display_name"
+          class="q-mr-xs"
+        >
+          <q-list dense style="min-width: 210px">
+            <q-item>
+              <q-item-section>
+                <q-item-label class="text-weight-medium">{{
+                  store.accountUser.display_name
+                }}</q-item-label>
+                <q-item-label caption>{{ store.accountUser.email }}</q-item-label>
+              </q-item-section>
+            </q-item>
+            <q-separator />
+            <q-item clickable v-close-popup @click="router.push('/security')">
+              <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
+              <q-item-section>Seguridad y contraseñas</q-item-section>
+            </q-item>
+            <q-item clickable v-close-popup @click="handleLogout">
+              <q-item-section avatar><q-icon name="logout" size="18px" /></q-item-section>
+              <q-item-section>Cerrar sesión</q-item-section>
+            </q-item>
+          </q-list>
+        </q-btn-dropdown>
 
         <q-btn
           flat
           dense
           round
+          size="sm"
           :icon="$q.dark.isActive ? 'light_mode' : 'dark_mode'"
           aria-label="Cambiar tema"
           @click="store.toggleTheme"
         />
+
+        <!-- Menú principal -->
+        <q-btn flat dense round size="sm" icon="menu" aria-label="Menú">
+          <q-menu auto-close>
+            <q-list dense style="min-width: 220px">
+              <q-item clickable @click="router.push('/')">
+                <q-item-section avatar><q-icon name="home" size="18px" /></q-item-section>
+                <q-item-section>Inicio</q-item-section>
+              </q-item>
+              <q-item clickable @click="router.push('/files')">
+                <q-item-section avatar><q-icon name="folder_copy" size="18px" /></q-item-section>
+                <q-item-section>Transferencia de archivos</q-item-section>
+              </q-item>
+              <q-item clickable @click="router.push('/security')">
+                <q-item-section avatar><q-icon name="shield" size="18px" /></q-item-section>
+                <q-item-section>Seguridad y acceso desatendido</q-item-section>
+              </q-item>
+              <q-item clickable @click="router.push('/settings')">
+                <q-item-section avatar><q-icon name="settings" size="18px" /></q-item-section>
+                <q-item-section>Configuración</q-item-section>
+              </q-item>
+              <q-separator />
+              <q-item clickable @click="router.push('/system')">
+                <q-item-section avatar><q-icon name="info" size="18px" /></q-item-section>
+                <q-item-section>Información del sistema</q-item-section>
+              </q-item>
+            </q-list>
+          </q-menu>
+        </q-btn>
       </q-toolbar>
     </q-header>
 
-    <q-drawer
-      v-model="leftDrawerOpen"
-      show-if-above
-      bordered
-      :width="248"
-      :class="$q.dark.isActive ? 'bg-grey-10' : 'bg-grey-1'"
-    >
-      <div class="q-pa-md flex items-center q-gutter-sm">
-        <img :src="xisLogo" alt="XisDesk" width="38" height="38" style="object-fit: contain" />
-        <div>
-          <div class="text-subtitle1 text-weight-bold leading-tight">{{ store.brand.product_name }}</div>
-          <div class="text-caption text-grey">v{{ store.brand.version }}</div>
-        </div>
-      </div>
-
-      <q-separator />
-
-      <q-list padding>
-        <q-item
-          v-for="item in navItems"
-          :key="item.to"
-          :to="item.to"
-          exact
-          clickable
-          v-ripple
-          active-class="text-primary text-weight-medium"
-        >
-          <q-item-section avatar>
-            <q-icon :name="item.icon" />
-          </q-item-section>
-          <q-item-section>{{ item.label }}</q-item-section>
-        </q-item>
-      </q-list>
-    </q-drawer>
-
     <q-page-container>
-      <q-page class="q-pa-lg">
+      <q-page :class="$q.dark.isActive ? 'page-dark' : 'page-light'">
         <router-view />
       </q-page>
     </q-page-container>
+
+    <!-- Diálogo de inicio de sesión / registro de cuenta -->
+    <q-dialog v-model="store.accountDialogOpen">
+      <q-card style="min-width: 390px">
+        <q-card-section class="row items-center q-gutter-sm">
+          <img :src="xisLogo" alt="XisDesk" width="28" height="28" style="object-fit: contain" />
+          <div class="text-h6">
+            {{ authMode === 'login' ? 'Iniciar sesión en XisDesk' : 'Crear cuenta XisDesk' }}
+          </div>
+        </q-card-section>
+        <q-separator />
+        <q-card-section class="column q-gutter-sm">
+          <div class="text-caption text-grey">
+            Servidor de cuentas: <code>{{ store.identityUrl }}</code>
+          </div>
+          <q-input
+            v-if="authMode === 'register'"
+            v-model="authName"
+            outlined
+            dense
+            label="Nombre para mostrar"
+          />
+          <q-input v-model="authEmail" outlined dense type="email" label="Correo electrónico" />
+          <q-input
+            v-model="authPassword"
+            outlined
+            dense
+            type="password"
+            label="Contraseña"
+            @keyup.enter="submitAuth"
+          />
+          <q-banner v-if="authError" dense rounded class="bg-negative text-white">
+            {{ authError }}
+          </q-banner>
+        </q-card-section>
+        <q-card-actions align="between" class="q-px-md q-pb-md">
+          <q-btn
+            flat
+            dense
+            no-caps
+            color="primary"
+            :label="authMode === 'login' ? 'Crear una cuenta' : 'Ya tengo cuenta'"
+            @click="authMode = authMode === 'login' ? 'register' : 'login'"
+          />
+          <div class="row q-gutter-xs">
+            <q-btn flat label="Cancelar" v-close-popup />
+            <q-btn
+              unelevated
+              color="primary"
+              :label="authMode === 'login' ? 'Entrar' : 'Registrarme'"
+              :loading="authLoading"
+              @click="submitAuth"
+            />
+          </div>
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
+    <!-- Diálogo de configuración rápida de servidor -->
+    <q-dialog v-model="store.serverDialogOpen">
+      <q-card style="min-width: 390px">
+        <q-card-section>
+          <div class="text-h6">Servidor XisDesk</div>
+          <div class="text-caption text-grey">
+            Introduce la IP o dominio donde corren <code>identity</code> (8443),
+            <code>signaling</code> (8444) y <code>relay</code> (4433/udp).
+          </div>
+        </q-card-section>
+        <q-card-section class="column q-gutter-sm">
+          <q-input
+            v-model="serverInput"
+            outlined
+            dense
+            label="IP o dominio"
+            placeholder="192.168.1.50"
+            @keyup.enter="submitServerConnect"
+          />
+          <q-banner v-if="serverError" dense rounded class="bg-negative text-white">
+            {{ serverError }}
+          </q-banner>
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Cerrar" v-close-popup />
+          <q-btn
+            unelevated
+            color="primary"
+            label="Conectar servidor"
+            :loading="serverLoading"
+            @click="submitServerConnect"
+          />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
   </q-layout>
 </template>
+
+<style scoped>
+.bg-dark-bar {
+  background: #14171f;
+}
+.page-dark {
+  background: #181c24;
+  min-height: calc(100vh - 45px);
+}
+.page-light {
+  background: #f4f6fa;
+  min-height: calc(100vh - 45px);
+}
+.tab-pill-active {
+  background: rgba(37, 99, 235, 0.16);
+  color: #60a5fa;
+  border-radius: 6px;
+}
+</style>

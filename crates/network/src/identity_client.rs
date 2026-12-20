@@ -1,7 +1,8 @@
-//! Cliente HTTP/TLS 1.3 para `servers/identity`.
+//! Cliente HTTP/TLS 1.3 para `servers/identity` (dispositivos, cuentas y dispositivos guardados).
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use xisdesk_security::{generate_nonce_hex, DeviceKeypair};
 
 use crate::{NetworkError, Result};
@@ -43,6 +44,38 @@ pub struct IssuedToken {
     pub access_token: String,
     pub expires_in_secs: i64,
     pub issuer_pubkey_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountPublic {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountAuthResponse {
+    pub token: String,
+    pub user: AccountPublic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedDeviceRecord {
+    pub device_id: String,
+    pub custom_name: String,
+    pub group_name: String,
+    pub favorite: bool,
+    pub notes: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertSavedDevicePayload {
+    pub custom_name: String,
+    pub group_name: String,
+    pub favorite: bool,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone)]
@@ -145,5 +178,136 @@ impl IdentityClient {
         resp.json()
             .await
             .map_err(|e| NetworkError::Protocol(e.to_string()))
+    }
+
+    pub async fn account_register(
+        &self,
+        email: &str,
+        display_name: &str,
+        password: &str,
+    ) -> Result<AccountAuthResponse> {
+        let url = format!("{}/v1/accounts/register", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "email": email,
+                "display_name": display_name,
+                "password": password,
+            }))
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "registro de cuenta falló ({status}): {text}"
+            )));
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))
+    }
+
+    pub async fn account_login(&self, email: &str, password: &str) -> Result<AccountAuthResponse> {
+        let url = format!("{}/v1/accounts/login", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "email": email,
+                "password": password,
+            }))
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "inicio de sesión falló ({status}): {text}"
+            )));
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))
+    }
+
+    pub async fn list_saved_devices(&self, token: &str) -> Result<Vec<SavedDeviceRecord>> {
+        let url = format!("{}/v1/accounts/me/devices", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "no se pudieron cargar los dispositivos ({status}): {text}"
+            )));
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))
+    }
+
+    pub async fn upsert_saved_device(
+        &self,
+        token: &str,
+        device_id: &str,
+        payload: &UpsertSavedDevicePayload,
+    ) -> Result<SavedDeviceRecord> {
+        let url = format!("{}/v1/accounts/me/devices/{device_id}", self.base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "no se pudo guardar el dispositivo ({status}): {text}"
+            )));
+        }
+
+        resp.json()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))
+    }
+
+    pub async fn delete_saved_device(&self, token: &str, device_id: &str) -> Result<()> {
+        let url = format!("{}/v1/accounts/me/devices/{device_id}", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "no se pudo eliminar el dispositivo ({status}): {text}"
+            )));
+        }
+
+        Ok(())
     }
 }

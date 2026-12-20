@@ -157,6 +157,7 @@ async fn process_message(
             timestamp_unix,
             candidates,
             protocol_major,
+            password,
             ..
         } => {
             if protocol_major != PROTOCOL_MAJOR {
@@ -207,6 +208,7 @@ async fn process_message(
                 nonce_hex,
                 timestamp_unix,
                 controller_candidates: candidates,
+                password,
             });
         }
         SignalingMessage::SessionAccept {
@@ -336,6 +338,7 @@ mod tests {
                 candidates: vec![],
                 protocol_major: 1,
                 protocol_minor: 0,
+                password: None,
             },
             &ctrl_tx,
             &mut ctrl_id,

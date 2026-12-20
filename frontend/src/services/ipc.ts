@@ -41,6 +41,32 @@ export interface DevicePublicRecord {
   revoked: boolean
 }
 
+export interface AccountPublic {
+  user_id: string
+  email: string
+  display_name: string
+  created_at: string
+}
+
+export interface AccountAuthResponse {
+  token: string
+  user: AccountPublic
+}
+
+export interface SavedDeviceRecord {
+  device_id: string
+  custom_name: string
+  group_name: string
+  favorite: boolean
+  notes: string
+  updated_at: string
+}
+
+export interface UnattendedSecurityStatus {
+  password_configured: boolean
+  allow_interactive: boolean
+}
+
 export interface RemoteFrameEvent {
   jpeg_base64: string
   width: number
@@ -98,16 +124,108 @@ export async function validateRemoteId(remoteId: string): Promise<string> {
   return invoke<string>('validate_remote_id', { remoteId })
 }
 
+export async function getUnattendedSecurityStatus(): Promise<UnattendedSecurityStatus> {
+  return invoke<UnattendedSecurityStatus>('get_unattended_security_status')
+}
+
+export async function setUnattendedPassword(
+  password: string,
+  allowInteractive: boolean,
+): Promise<UnattendedSecurityStatus> {
+  return invoke<UnattendedSecurityStatus>('set_unattended_password', {
+    password,
+    allowInteractive,
+  })
+}
+
+export async function clearUnattendedPassword(): Promise<UnattendedSecurityStatus> {
+  return invoke<UnattendedSecurityStatus>('clear_unattended_password')
+}
+
 export async function registerDeviceOnline(identityUrl?: string): Promise<DevicePublicRecord> {
   return invoke<DevicePublicRecord>('register_device_online', { identityUrl: identityUrl ?? null })
+}
+
+export async function accountRegister(
+  email: string,
+  displayName: string,
+  password: string,
+  identityUrl?: string,
+): Promise<AccountAuthResponse> {
+  return invoke<AccountAuthResponse>('account_register', {
+    identityUrl: identityUrl ?? null,
+    email,
+    displayName,
+    password,
+  })
+}
+
+export async function accountLogin(
+  email: string,
+  password: string,
+  identityUrl?: string,
+): Promise<AccountAuthResponse> {
+  return invoke<AccountAuthResponse>('account_login', {
+    identityUrl: identityUrl ?? null,
+    email,
+    password,
+  })
+}
+
+export async function accountListDevices(
+  token: string,
+  identityUrl?: string,
+): Promise<SavedDeviceRecord[]> {
+  return invoke<SavedDeviceRecord[]>('account_list_devices', {
+    identityUrl: identityUrl ?? null,
+    token,
+  })
+}
+
+export async function accountUpsertDevice(
+  token: string,
+  deviceId: string,
+  customName: string,
+  groupName: string,
+  favorite: boolean,
+  notes: string,
+  identityUrl?: string,
+): Promise<SavedDeviceRecord> {
+  return invoke<SavedDeviceRecord>('account_upsert_device', {
+    identityUrl: identityUrl ?? null,
+    token,
+    deviceId,
+    customName,
+    groupName,
+    favorite,
+    notes,
+  })
+}
+
+export async function accountDeleteDevice(
+  token: string,
+  deviceId: string,
+  identityUrl?: string,
+): Promise<void> {
+  return invoke<void>('account_delete_device', {
+    identityUrl: identityUrl ?? null,
+    token,
+    deviceId,
+  })
 }
 
 export async function connectSignaling(signalingUrl?: string): Promise<void> {
   return invoke<void>('connect_signaling', { signalingUrl: signalingUrl ?? null })
 }
 
-export async function requestRemoteSession(targetDeviceId: string): Promise<string> {
-  return invoke<string>('request_remote_session', { targetDeviceId })
+export async function requestRemoteSession(
+  targetDeviceId: string,
+  password?: string,
+): Promise<string> {
+  return invoke<string>('request_remote_session', {
+    targetDeviceId,
+    password: password ?? null,
+  })
 }
 
 export async function acceptIncomingSession(sessionId: string): Promise<void> {

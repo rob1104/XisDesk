@@ -8,15 +8,30 @@ import {
   type ThemeMode,
 } from '../branding/brand.config'
 import {
+  accountDeleteDevice,
+  accountListDevices,
+  accountLogin,
+  accountRegister,
+  accountUpsertDevice,
+  connectSignaling,
   fetchBrandConfig,
   fetchDeviceInfo,
   fetchServiceEndpoints,
   fetchSystemInfo,
+  getUnattendedSecurityStatus,
   isTauriRuntime,
+  registerDeviceOnline,
+  type AccountPublic,
   type AppConfig,
   type DeviceIdentity,
+  type SavedDeviceRecord,
   type SystemInfo,
+  type UnattendedSecurityStatus,
 } from '../services/ipc'
+
+const LS_SERVER_HOST = 'xisdesk_server_host'
+const LS_ACCOUNT_TOKEN = 'xisdesk_account_token'
+const LS_ACCOUNT_USER = 'xisdesk_account_user'
 
 export const useAppStore = defineStore('app', () => {
   const brand = ref<BrandConfig>(DEFAULT_BRAND)
@@ -27,11 +42,50 @@ export const useAppStore = defineStore('app', () => {
   const initError = ref<string | null>(null)
   const themeMode = ref<ThemeMode>(DEFAULT_BRAND.default_theme)
 
+  const serverHost = ref<string>(localStorage.getItem(LS_SERVER_HOST) ?? '127.0.0.1')
+  const onlineConnected = ref(false)
+
+  const accountToken = ref<string | null>(localStorage.getItem(LS_ACCOUNT_TOKEN))
+  const accountUser = ref<AccountPublic | null>(
+    (() => {
+      try {
+        const raw = localStorage.getItem(LS_ACCOUNT_USER)
+        return raw ? (JSON.parse(raw) as AccountPublic) : null
+      } catch {
+        return null
+      }
+    })(),
+  )
+  const savedDevices = ref<SavedDeviceRecord[]>([])
+  const unattendedStatus = ref<UnattendedSecurityStatus>({
+    password_configured: false,
+    allow_interactive: true,
+  })
+
+  const accountDialogOpen = ref(false)
+  const serverDialogOpen = ref(false)
+
   const formattedDeviceId = computed(() => {
     const id = device.value?.device_id
     if (!id || id.length !== 9) return '--- --- ---'
     return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`
   })
+
+  const identityUrl = computed(() => `http://${serverHost.value.trim()}:8443`)
+  const signalingUrl = computed(() => `ws://${serverHost.value.trim()}:8444/ws`)
+
+  const availableGroups = computed(() => {
+    const set = new Set<string>()
+    for (const d of savedDevices.value) {
+      set.add(d.group_name || 'General')
+    }
+    return Array.from(set).sort()
+  })
+
+  function setServerHost(host: string): void {
+    serverHost.value = host.trim()
+    localStorage.setItem(LS_SERVER_HOST, serverHost.value)
+  }
 
   function setTheme(mode: ThemeMode): void {
     themeMode.value = mode
@@ -44,6 +98,93 @@ export const useAppStore = defineStore('app', () => {
 
   function toggleTheme(): void {
     setTheme(Dark.isActive ? 'light' : 'dark')
+  }
+
+  async function refreshUnattendedStatus(): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      unattendedStatus.value = await getUnattendedSecurityStatus()
+    } catch {
+      // mantener estado previo
+    }
+  }
+
+  async function connectToServer(): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new Error('El runtime nativo Tauri no está activo en esta vista previa.')
+    }
+    const host = serverHost.value.trim()
+    if (!host) {
+      throw new Error('Introduce la IP o host del servidor.')
+    }
+    localStorage.setItem(LS_SERVER_HOST, host)
+    await registerDeviceOnline(identityUrl.value)
+    await connectSignaling(signalingUrl.value)
+    onlineConnected.value = true
+  }
+
+  async function login(email: string, password: string): Promise<void> {
+    const auth = await accountLogin(email, password, identityUrl.value)
+    accountToken.value = auth.token
+    accountUser.value = auth.user
+    localStorage.setItem(LS_ACCOUNT_TOKEN, auth.token)
+    localStorage.setItem(LS_ACCOUNT_USER, JSON.stringify(auth.user))
+    await refreshSavedDevices()
+  }
+
+  async function registerAccount(
+    email: string,
+    displayName: string,
+    password: string,
+  ): Promise<void> {
+    const auth = await accountRegister(email, displayName, password, identityUrl.value)
+    accountToken.value = auth.token
+    accountUser.value = auth.user
+    localStorage.setItem(LS_ACCOUNT_TOKEN, auth.token)
+    localStorage.setItem(LS_ACCOUNT_USER, JSON.stringify(auth.user))
+    await refreshSavedDevices()
+  }
+
+  function logout(): void {
+    accountToken.value = null
+    accountUser.value = null
+    savedDevices.value = []
+    localStorage.removeItem(LS_ACCOUNT_TOKEN)
+    localStorage.removeItem(LS_ACCOUNT_USER)
+  }
+
+  async function refreshSavedDevices(): Promise<void> {
+    if (!accountToken.value || !isTauriRuntime()) return
+    savedDevices.value = await accountListDevices(accountToken.value, identityUrl.value)
+  }
+
+  async function saveDevice(
+    deviceId: string,
+    customName: string,
+    groupName: string,
+    favorite: boolean,
+    notes: string,
+  ): Promise<SavedDeviceRecord> {
+    if (!accountToken.value) {
+      throw new Error('Inicia sesión en tu cuenta para guardar y renombrar dispositivos.')
+    }
+    const saved = await accountUpsertDevice(
+      accountToken.value,
+      deviceId,
+      customName,
+      groupName,
+      favorite,
+      notes,
+      identityUrl.value,
+    )
+    await refreshSavedDevices()
+    return saved
+  }
+
+  async function removeSavedDevice(deviceId: string): Promise<void> {
+    if (!accountToken.value) return
+    await accountDeleteDevice(accountToken.value, deviceId, identityUrl.value)
+    await refreshSavedDevices()
   }
 
   async function initialize(): Promise<void> {
@@ -68,6 +209,12 @@ export const useAppStore = defineStore('app', () => {
       config.value = loadedConfig
       applyBrandCssVariables(loadedBrand)
       setTheme(loadedBrand.default_theme)
+      await refreshUnattendedStatus()
+      if (accountToken.value) {
+        await refreshSavedDevices().catch(() => {
+          logout()
+        })
+      }
     } catch (err) {
       initError.value = err instanceof Error ? err.message : String(err)
     }
@@ -81,9 +228,29 @@ export const useAppStore = defineStore('app', () => {
     runtimeAvailable,
     initError,
     themeMode,
+    serverHost,
+    onlineConnected,
+    accountToken,
+    accountUser,
+    savedDevices,
+    unattendedStatus,
+    availableGroups,
+    accountDialogOpen,
+    serverDialogOpen,
     formattedDeviceId,
+    identityUrl,
+    signalingUrl,
+    setServerHost,
     setTheme,
     toggleTheme,
+    refreshUnattendedStatus,
+    connectToServer,
+    login,
+    registerAccount,
+    logout,
+    refreshSavedDevices,
+    saveDevice,
+    removeSavedDevice,
     initialize,
   }
 })

@@ -1,32 +1,47 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { useAppStore } from '../stores/appStore'
 import {
   acceptIncomingSession,
-  connectSignaling,
   listenIncomingSession,
   listenSessionRejected,
   listenSessionStatus,
-  registerDeviceOnline,
   rejectIncomingSession,
   requestRemoteSession,
   type IncomingSessionEvent,
+  type SavedDeviceRecord,
 } from '../services/ipc'
 
 const $q = useQuasar()
 const router = useRouter()
 const store = useAppStore()
 
-const serverHost = ref('127.0.0.1')
 const remoteId = ref('')
+const activeTab = ref<'devices' | 'favorites' | 'recent'>('devices')
+const viewMode = ref<'grid' | 'list'>('grid')
+const selectedGroup = ref<string>('Todos')
+const searchQuery = ref('')
+
 const statusMessage = ref<string | null>(null)
 const statusError = ref<string | null>(null)
-const connectingServer = ref(false)
-const onlineConnected = ref(false)
 const incoming = ref<IncomingSessionEvent | null>(null)
+
+// Diálogo de contraseña al conectar
+const passwordDialogOpen = ref(false)
+const pendingConnectTarget = ref('')
+const connectPassword = ref('')
+
+// Diálogo para guardar / renombrar / agrupar dispositivo
+const editDialogOpen = ref(false)
+const editDeviceId = ref('')
+const editCustomName = ref('')
+const editGroupName = ref('General')
+const editFavorite = ref(false)
+const editNotes = ref('')
+const editSaving = ref(false)
 
 const unlisteners: UnlistenFn[] = []
 
@@ -55,7 +70,7 @@ onMounted(async () => {
       } else if (ev.state === 'error' && ev.detail) {
         statusError.value = ev.detail
       } else if (ev.state === 'signaling_disconnected') {
-        onlineConnected.value = false
+        store.onlineConnected = false
       }
     }),
   )
@@ -67,6 +82,29 @@ onBeforeUnmount(() => {
   }
 })
 
+const groupFilterOptions = computed(() => ['Todos', ...store.availableGroups])
+
+const filteredDevices = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return store.savedDevices.filter((d) => {
+    if (activeTab.value === 'favorites' && !d.favorite) return false
+    if (selectedGroup.value !== 'Todos' && d.group_name !== selectedGroup.value) return false
+    if (q) {
+      const hit =
+        d.custom_name.toLowerCase().includes(q) ||
+        d.device_id.includes(q) ||
+        d.group_name.toLowerCase().includes(q)
+      if (!hit) return false
+    }
+    return true
+  })
+})
+
+function formatId(id: string): string {
+  if (id.length !== 9) return id
+  return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`
+}
+
 async function copyDeviceId(): Promise<void> {
   if (!store.device?.device_id) return
   try {
@@ -77,33 +115,102 @@ async function copyDeviceId(): Promise<void> {
   }
 }
 
-async function handleConnectServer(): Promise<void> {
-  statusError.value = null
+async function connectToId(targetId: string, pwd?: string): Promise<void> {
   statusMessage.value = null
+  statusError.value = null
   if (!store.runtimeAvailable) {
     statusError.value = 'El runtime nativo Tauri no está activo en esta vista previa.'
     return
   }
+  try {
+    const sessionId = await requestRemoteSession(targetId, pwd)
+    statusMessage.value = `Solicitud enviada a ${formatId(targetId)} (sesión ${sessionId.slice(0, 8)}…).`
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : String(err)
+  }
+}
 
-  const host = serverHost.value.trim()
-  if (!host) {
-    statusError.value = 'Introduce la IP o dominio del servidor.'
+function openPasswordConnect(targetId?: string): void {
+  const id = (targetId ?? remoteId.value).trim()
+  if (!id) {
+    statusError.value = 'Introduce un ID remoto primero.'
     return
   }
+  pendingConnectTarget.value = id
+  connectPassword.value = ''
+  passwordDialogOpen.value = true
+}
 
-  connectingServer.value = true
+async function submitPasswordConnect(): Promise<void> {
+  const target = pendingConnectTarget.value
+  const pwd = connectPassword.value
+  passwordDialogOpen.value = false
+  connectPassword.value = ''
+  await connectToId(target, pwd)
+}
+
+function openAddDeviceDialog(): void {
+  if (!store.accountUser) {
+    store.accountDialogOpen = true
+    return
+  }
+  editDeviceId.value = remoteId.value.trim()
+  editCustomName.value = ''
+  editGroupName.value = 'General'
+  editFavorite.value = false
+  editNotes.value = ''
+  editDialogOpen.value = true
+}
+
+function openEditDeviceDialog(dev: SavedDeviceRecord): void {
+  editDeviceId.value = dev.device_id
+  editCustomName.value = dev.custom_name
+  editGroupName.value = dev.group_name
+  editFavorite.value = dev.favorite
+  editNotes.value = dev.notes
+  editDialogOpen.value = true
+}
+
+async function submitSaveDevice(): Promise<void> {
+  editSaving.value = true
+  statusError.value = null
   try {
-    const idUrl = `http://${host}:8443`
-    const sigUrl = `ws://${host}:8444/ws`
-    await registerDeviceOnline(idUrl)
-    await connectSignaling(sigUrl)
-    onlineConnected.value = true
-    statusMessage.value = `En línea y listo en ${host} (Identity + Signaling).`
+    await store.saveDevice(
+      editDeviceId.value,
+      editCustomName.value,
+      editGroupName.value,
+      editFavorite.value,
+      editNotes.value,
+    )
+    editDialogOpen.value = false
+    $q.notify({ type: 'positive', message: 'Dispositivo guardado' })
   } catch (err) {
-    onlineConnected.value = false
     statusError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    connectingServer.value = false
+    editSaving.value = false
+  }
+}
+
+async function toggleFavorite(dev: SavedDeviceRecord): Promise<void> {
+  try {
+    await store.saveDevice(
+      dev.device_id,
+      dev.custom_name,
+      dev.group_name,
+      !dev.favorite,
+      dev.notes,
+    )
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function deleteDevice(dev: SavedDeviceRecord): Promise<void> {
+  try {
+    await store.removeSavedDevice(dev.device_id)
+    $q.notify({ type: 'info', message: `${dev.custom_name} eliminado` })
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -129,165 +236,494 @@ async function handleReject(): Promise<void> {
     statusError.value = err instanceof Error ? err.message : String(err)
   }
 }
-
-async function handleConnect(): Promise<void> {
-  statusMessage.value = null
-  statusError.value = null
-
-  if (!store.runtimeAvailable) {
-    statusError.value = 'El runtime nativo Tauri no está activo en esta vista previa del navegador.'
-    return
-  }
-
-  try {
-    const sessionId = await requestRemoteSession(remoteId.value)
-    statusMessage.value = `Solicitud enviada (sesión ${sessionId.slice(0, 8)}…). Esperando aceptación.`
-  } catch (err) {
-    statusError.value = err instanceof Error ? err.message : String(err)
-  }
-}
 </script>
 
 <template>
-  <div class="column q-gutter-lg">
-    <q-banner v-if="incoming" rounded class="bg-primary text-white">
-      <template #avatar>
-        <q-icon name="screen_share" />
-      </template>
-      El equipo <strong>{{ incoming.controller_device_id }}</strong> solicita ver y controlar tu
-      escritorio.
+  <div class="column">
+    <!-- Barra de dirección remota estilo AnyDesk (todo el ancho) -->
+    <div
+      class="address-bar row items-center q-px-md q-py-xs q-gutter-sm"
+      :class="$q.dark.isActive ? 'address-dark' : 'address-light'"
+    >
+      <q-icon
+        name="circle"
+        size="12px"
+        :color="store.onlineConnected ? 'positive' : 'warning'"
+        class="cursor-pointer"
+        @click="store.serverDialogOpen = true"
+      >
+        <q-tooltip>
+          {{
+            store.onlineConnected
+              ? `En línea en ${store.serverHost}`
+              : 'Desconectado del servidor (clic para conectar)'
+          }}
+        </q-tooltip>
+      </q-icon>
+
+      <input
+        v-model="remoteId"
+        type="text"
+        class="col address-input mono-id"
+        placeholder="Introduce el ID remoto (9 dígitos)..."
+        @keyup.enter="connectToId(remoteId)"
+      />
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        icon="lock"
+        aria-label="Conectar con contraseña"
+        @click="openPasswordConnect()"
+      >
+        <q-tooltip>Conectar usando contraseña desatendida</q-tooltip>
+      </q-btn>
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        icon="bookmark_add"
+        aria-label="Guardar dispositivo"
+        @click="openAddDeviceDialog"
+      >
+        <q-tooltip>Guardar en mis dispositivos</q-tooltip>
+      </q-btn>
+
+      <q-btn
+        unelevated
+        dense
+        color="primary"
+        icon="arrow_forward"
+        label="Conectar"
+        no-caps
+        class="q-px-md"
+        @click="connectToId(remoteId)"
+      />
+    </div>
+
+    <!-- Banner de conexión entrante -->
+    <q-banner v-if="incoming" class="bg-primary text-white">
+      <template #avatar><q-icon name="screen_share" /></template>
+      El equipo <strong>{{ formatId(incoming.controller_device_id) }}</strong> solicita ver y
+      controlar tu escritorio.
       <template #action>
         <q-btn flat color="white" label="Rechazar" @click="handleReject" />
         <q-btn unelevated color="positive" label="Aceptar" @click="handleAccept" />
       </template>
     </q-banner>
 
-    <div class="row q-col-gutter-lg">
-      <div class="col-12 col-md-5">
-        <q-card flat bordered>
-          <q-card-section>
-            <div class="text-overline text-grey">Este equipo</div>
-            <div class="row items-center justify-between q-mt-xs">
-              <div class="text-h4 text-weight-bold mono-id">
-                {{ store.formattedDeviceId }}
-              </div>
+    <!-- Cabecera hero: Este puesto de trabajo + ID grande -->
+    <div class="hero-strip column items-center q-py-lg q-px-md">
+      <div class="row items-center justify-center q-gutter-md flex-wrap">
+        <span class="text-subtitle1 text-grey">Este puesto de trabajo</span>
+        <span
+          class="text-h3 text-weight-bold mono-id hero-id cursor-pointer"
+          @click="copyDeviceId"
+        >
+          {{ store.formattedDeviceId }}
+          <q-tooltip>Clic para copiar ID</q-tooltip>
+        </span>
+
+        <div class="row items-center q-gutter-xs">
+          <q-btn
+            flat
+            dense
+            round
+            icon="info_outline"
+            aria-label="Información"
+            @click="router.push('/system')"
+          >
+            <q-tooltip>Información del sistema</q-tooltip>
+          </q-btn>
+          <q-btn
+            flat
+            dense
+            round
+            :icon="store.unattendedStatus.password_configured ? 'lock' : 'lock_open'"
+            :color="store.unattendedStatus.password_configured ? 'positive' : 'grey'"
+            aria-label="Seguridad"
+            @click="router.push('/security')"
+          >
+            <q-tooltip>
+              {{
+                store.unattendedStatus.password_configured
+                  ? 'Acceso desatendido protegido con contraseña'
+                  : 'Configurar contraseña de acceso desatendido'
+              }}
+            </q-tooltip>
+          </q-btn>
+          <q-btn
+            outline
+            dense
+            no-caps
+            color="primary"
+            icon="content_copy"
+            label="Copiar ID"
+            class="q-px-sm"
+            @click="copyDeviceId"
+          />
+        </div>
+      </div>
+
+      <q-banner
+        v-if="statusError"
+        dense
+        rounded
+        class="bg-negative text-white q-mt-md"
+        style="max-width: 720px; width: 100%"
+      >
+        {{ statusError }}
+      </q-banner>
+      <q-banner
+        v-if="statusMessage"
+        dense
+        rounded
+        class="bg-info text-white q-mt-md"
+        style="max-width: 720px; width: 100%"
+      >
+        {{ statusMessage }}
+      </q-banner>
+    </div>
+
+    <!-- Pestañas horizontales estilo AnyDesk + RustDesk -->
+    <div class="q-px-lg q-pb-xl" style="max-width: 1280px; width: 100%; margin: 0 auto">
+      <div class="row items-center justify-between q-mb-md flex-wrap q-gutter-sm">
+        <q-tabs
+          v-model="activeTab"
+          dense
+          no-caps
+          active-color="primary"
+          indicator-color="primary"
+          align="left"
+        >
+          <q-tab name="devices" label="Dispositivos" />
+          <q-tab name="favorites" label="Favoritos" />
+          <q-tab name="recent" label="Sesiones recientes" />
+        </q-tabs>
+
+        <div class="row items-center q-gutter-sm">
+          <q-input
+            v-if="store.accountUser && activeTab !== 'recent'"
+            v-model="searchQuery"
+            dense
+            outlined
+            placeholder="Buscar..."
+            style="min-width: 170px"
+          >
+            <template #prepend><q-icon name="search" size="18px" /></template>
+          </q-input>
+
+          <q-btn
+            v-if="store.accountUser"
+            unelevated
+            dense
+            no-caps
+            color="primary"
+            icon="add"
+            label="Agregar"
+            class="q-px-sm"
+            @click="openAddDeviceDialog"
+          />
+
+          <q-btn-toggle
+            v-model="viewMode"
+            dense
+            flat
+            toggle-color="primary"
+            :options="[
+              { icon: 'grid_view', value: 'grid' },
+              { icon: 'view_list', value: 'list' },
+            ]"
+          />
+        </div>
+      </div>
+
+      <!-- Filtros por grupo -->
+      <div
+        v-if="store.accountUser && activeTab !== 'recent' && store.availableGroups.length > 0"
+        class="row q-gutter-xs q-mb-md"
+      >
+        <q-chip
+          v-for="group in groupFilterOptions"
+          :key="group"
+          clickable
+          dense
+          :outline="selectedGroup !== group"
+          :color="selectedGroup === group ? 'primary' : 'grey'"
+          :text-color="selectedGroup === group ? 'white' : undefined"
+          @click="selectedGroup = group"
+        >
+          {{ group }}
+        </q-chip>
+      </div>
+
+      <!-- Estado: sin sesión de cuenta -->
+      <q-card
+        v-if="activeTab !== 'recent' && !store.accountUser"
+        flat
+        bordered
+        class="q-pa-xl text-center"
+      >
+        <q-icon name="manage_accounts" size="48px" color="primary" />
+        <div class="text-h6 q-mt-sm">Inicia sesión para ver tus dispositivos</div>
+        <div class="text-body2 text-grey q-mt-xs q-mb-md">
+          Guarda equipos con nombre personalizado, organízalos por grupos y sincroniza tu libreta
+          entre tu laptop y tu PC del trabajo.
+        </div>
+        <q-btn
+          unelevated
+          color="primary"
+          icon="login"
+          label="Iniciar sesión o crear cuenta"
+          @click="store.accountDialogOpen = true"
+        />
+      </q-card>
+
+      <!-- Estado: sesiones recientes vacías -->
+      <q-card v-else-if="activeTab === 'recent'" flat bordered class="q-pa-xl text-center">
+        <q-icon name="history" size="48px" color="grey-6" />
+        <div class="text-subtitle1 q-mt-sm">Sin sesiones recientes</div>
+        <div class="text-body2 text-grey">
+          Las conexiones realizadas se mostrarán aquí para reconectar en un clic.
+        </div>
+      </q-card>
+
+      <!-- Estado: cuenta iniciada pero sin dispositivos -->
+      <q-card
+        v-else-if="filteredDevices.length === 0"
+        flat
+        bordered
+        class="q-pa-xl text-center"
+      >
+        <q-icon name="devices" size="48px" color="grey-6" />
+        <div class="text-subtitle1 q-mt-sm">No hay dispositivos en esta vista</div>
+        <div class="text-body2 text-grey q-mb-md">
+          Agrega un equipo por su ID de 9 dígitos para renombrarlo y organizarlo en un grupo.
+        </div>
+        <q-btn
+          unelevated
+          color="primary"
+          icon="add"
+          label="Agregar dispositivo"
+          @click="openAddDeviceDialog"
+        />
+      </q-card>
+
+      <!-- Vista en cuadrícula (tarjetas estilo AnyDesk/RustDesk) -->
+      <div v-else-if="viewMode === 'grid'" class="row q-col-gutter-md">
+        <div
+          v-for="dev in filteredDevices"
+          :key="dev.device_id"
+          class="col-12 col-sm-6 col-md-4 col-lg-3"
+        >
+          <q-card flat bordered class="device-card">
+            <div class="device-banner row items-start justify-between q-pa-sm">
+              <q-badge color="dark" :label="dev.group_name" />
               <q-btn
                 flat
+                dense
                 round
-                icon="content_copy"
-                :disable="!store.device"
-                aria-label="Copiar ID"
-                @click="copyDeviceId"
+                size="sm"
+                :icon="dev.favorite ? 'star' : 'star_border'"
+                :color="dev.favorite ? 'amber' : 'white'"
+                @click.stop="toggleFavorite(dev)"
               />
             </div>
-            <div class="text-caption text-grey q-mt-sm">
-              {{
-                store.device ? store.device.display_name : 'Identidad disponible al iniciar en Tauri'
-              }}
-            </div>
-          </q-card-section>
-          <q-separator />
-          <q-card-section class="column q-gutter-sm">
-            <div class="row q-col-gutter-sm items-center">
-              <div class="col">
-                <q-input
-                  v-model="serverHost"
-                  dense
-                  outlined
-                  label="IP o host del servidor"
-                  placeholder="192.168.1.50"
-                />
+
+            <q-card-section class="row items-center justify-between q-py-sm">
+              <div class="cursor-pointer col" @click="connectToId(dev.device_id)">
+                <div class="text-subtitle2 text-weight-bold ellipsis">{{ dev.custom_name }}</div>
+                <div class="text-caption text-grey mono-id">{{ formatId(dev.device_id) }}</div>
               </div>
-              <div class="col-auto">
-                <q-btn
-                  unelevated
-                  color="primary"
-                  :label="onlineConnected ? 'Reconectar' : 'Conectar servidor'"
-                  :loading="connectingServer"
-                  :disable="!store.runtimeAvailable"
-                  @click="handleConnectServer"
-                />
-              </div>
-            </div>
-            <div class="row items-center q-gutter-xs text-caption">
-              <q-icon
-                name="circle"
-                size="10px"
-                :color="onlineConnected ? 'positive' : store.runtimeAvailable ? 'info' : 'warning'"
+
+              <q-btn flat dense round size="sm" icon="more_vert">
+                <q-menu auto-close>
+                  <q-list dense style="min-width: 170px">
+                    <q-item clickable @click="connectToId(dev.device_id)">
+                      <q-item-section avatar><q-icon name="play_arrow" size="18px" /></q-item-section>
+                      <q-item-section>Conectar</q-item-section>
+                    </q-item>
+                    <q-item clickable @click="openPasswordConnect(dev.device_id)">
+                      <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
+                      <q-item-section>Conectar con contraseña</q-item-section>
+                    </q-item>
+                    <q-item clickable @click="openEditDeviceDialog(dev)">
+                      <q-item-section avatar><q-icon name="edit" size="18px" /></q-item-section>
+                      <q-item-section>Renombrar / Grupo</q-item-section>
+                    </q-item>
+                    <q-separator />
+                    <q-item clickable @click="deleteDevice(dev)">
+                      <q-item-section avatar
+                        ><q-icon name="delete" size="18px" color="negative"
+                      /></q-item-section>
+                      <q-item-section class="text-negative">Eliminar</q-item-section>
+                    </q-item>
+                  </q-list>
+                </q-menu>
+              </q-btn>
+            </q-card-section>
+          </q-card>
+        </div>
+      </div>
+
+      <!-- Vista en lista -->
+      <q-list v-else bordered separator class="rounded-borders">
+        <q-item v-for="dev in filteredDevices" :key="dev.device_id" clickable>
+          <q-item-section avatar>
+            <q-btn
+              flat
+              dense
+              round
+              size="sm"
+              :icon="dev.favorite ? 'star' : 'star_border'"
+              :color="dev.favorite ? 'amber' : 'grey'"
+              @click.stop="toggleFavorite(dev)"
+            />
+          </q-item-section>
+          <q-item-section @click="connectToId(dev.device_id)">
+            <q-item-label class="text-weight-medium">{{ dev.custom_name }}</q-item-label>
+            <q-item-label caption class="mono-id">
+              {{ formatId(dev.device_id) }} · {{ dev.group_name }}
+            </q-item-label>
+          </q-item-section>
+          <q-item-section side>
+            <div class="row q-gutter-xs">
+              <q-btn
+                flat
+                dense
+                round
+                size="sm"
+                icon="edit"
+                @click.stop="openEditDeviceDialog(dev)"
               />
-              <span>
-                {{
-                  onlineConnected
-                    ? `En línea en ${serverHost} · Esperando conexiones`
-                    : store.runtimeAvailable
-                      ? 'Sin conectar al servidor de señalización'
-                      : 'Vista previa web (sin Tauri 2)'
-                }}
-              </span>
+              <q-btn
+                flat
+                dense
+                round
+                size="sm"
+                icon="delete"
+                color="negative"
+                @click.stop="deleteDevice(dev)"
+              />
+              <q-btn
+                unelevated
+                dense
+                no-caps
+                size="sm"
+                color="primary"
+                label="Conectar"
+                @click.stop="connectToId(dev.device_id)"
+              />
             </div>
-          </q-card-section>
-        </q-card>
-      </div>
-
-      <div class="col-12 col-md-7">
-        <q-card flat bordered>
-          <q-card-section>
-            <div class="text-overline text-grey">Controlar equipo remoto</div>
-            <div class="row q-col-gutter-sm items-center q-mt-xs">
-              <div class="col">
-                <q-input
-                  v-model="remoteId"
-                  outlined
-                  dense
-                  placeholder="Introduce el ID remoto (9 dígitos)"
-                  class="mono-id"
-                  @keyup.enter="handleConnect"
-                />
-              </div>
-              <div class="col-auto">
-                <q-btn
-                  unelevated
-                  color="primary"
-                  icon="play_arrow"
-                  label="Conectar"
-                  @click="handleConnect"
-                />
-              </div>
-            </div>
-            <q-banner v-if="statusError" dense class="bg-negative text-white q-mt-md" rounded>
-              {{ statusError }}
-            </q-banner>
-            <q-banner v-if="statusMessage" dense class="bg-info text-white q-mt-md" rounded>
-              {{ statusMessage }}
-            </q-banner>
-          </q-card-section>
-        </q-card>
-      </div>
+          </q-item-section>
+        </q-item>
+      </q-list>
     </div>
 
-    <div class="row q-col-gutter-lg">
-      <div class="col-12 col-md-6">
-        <q-card flat bordered>
-          <q-card-section>
-            <div class="text-subtitle1 text-weight-medium">Dispositivos registrados</div>
-            <div class="text-body2 text-grey q-mt-sm">
-              La libreta empresarial se sincroniza con <code>servers/identity</code> y
-              <code>servers/api</code>.
-            </div>
-          </q-card-section>
-        </q-card>
-      </div>
+    <!-- Diálogo: Conectar con contraseña -->
+    <q-dialog v-model="passwordDialogOpen">
+      <q-card style="min-width: 360px">
+        <q-card-section>
+          <div class="text-h6">Conectar con contraseña</div>
+          <div class="text-caption text-grey mono-id">{{ formatId(pendingConnectTarget) }}</div>
+        </q-card-section>
+        <q-card-section>
+          <q-input
+            v-model="connectPassword"
+            outlined
+            dense
+            type="password"
+            label="Contraseña de acceso desatendido"
+            autofocus
+            @keyup.enter="submitPasswordConnect"
+          />
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Cancelar" v-close-popup />
+          <q-btn unelevated color="primary" label="Conectar" @click="submitPasswordConnect" />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
 
-      <div class="col-12 col-md-6">
-        <q-card flat bordered>
-          <q-card-section>
-            <div class="text-subtitle1 text-weight-medium">Sesiones recientes</div>
-            <div class="text-body2 text-grey q-mt-sm">
-              No se han registrado sesiones en esta instalación.
-            </div>
-          </q-card-section>
-        </q-card>
-      </div>
-    </div>
+    <!-- Diálogo: Guardar / Renombrar / Grupo -->
+    <q-dialog v-model="editDialogOpen">
+      <q-card style="min-width: 390px">
+        <q-card-section>
+          <div class="text-h6">Guardar / Editar dispositivo</div>
+        </q-card-section>
+        <q-card-section class="column q-gutter-sm">
+          <q-input
+            v-model="editDeviceId"
+            outlined
+            dense
+            label="ID de 9 dígitos"
+            class="mono-id"
+          />
+          <q-input
+            v-model="editCustomName"
+            outlined
+            dense
+            label="Nombre personalizado (ej. PC Contabilidad)"
+          />
+          <q-input
+            v-model="editGroupName"
+            outlined
+            dense
+            label="Grupo (ej. Oficina, Casa, Servidores)"
+          />
+          <q-input v-model="editNotes" outlined dense label="Notas (opcional)" />
+          <q-toggle v-model="editFavorite" color="amber" label="Marcar como favorito" />
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Cancelar" v-close-popup />
+          <q-btn
+            unelevated
+            color="primary"
+            label="Guardar"
+            :loading="editSaving"
+            @click="submitSaveDevice"
+          />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
   </div>
 </template>
+
+<style scoped>
+.address-bar {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+.address-dark {
+  background: #10131a;
+}
+.address-light {
+  background: #eef2f7;
+}
+.address-input {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: inherit;
+  font-size: 0.95rem;
+  padding: 6px 4px;
+}
+.hero-id {
+  color: var(--brand-primary);
+  letter-spacing: 0.06em;
+}
+.device-card {
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+.device-card:hover {
+  border-color: var(--brand-primary);
+}
+.device-banner {
+  height: 92px;
+  background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 55%, #65a30d 100%);
+}
+</style>

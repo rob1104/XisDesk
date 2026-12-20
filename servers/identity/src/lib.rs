@@ -1,7 +1,12 @@
 //! Servidor de identidad y registro de dispositivos de XisDesk (`servers/identity`).
 
+pub mod accounts;
+
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use accounts::{account_router, AccountStore};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -68,14 +73,23 @@ pub struct IdentityState {
     devices: RwLock<HashMap<String, DeviceRecord>>,
     replay_guard: RwLock<ReplayGuard>,
     issuer_keypair: DeviceKeypair,
+    pub accounts: Arc<AccountStore>,
 }
 
 impl IdentityState {
     pub fn new(issuer_keypair: DeviceKeypair) -> Arc<Self> {
+        Self::new_with_storage(issuer_keypair, None)
+    }
+
+    pub fn new_with_storage(
+        issuer_keypair: DeviceKeypair,
+        accounts_file: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             devices: RwLock::new(HashMap::new()),
             replay_guard: RwLock::new(ReplayGuard::new(MAX_CLOCK_SKEW_SECS)),
             issuer_keypair,
+            accounts: AccountStore::new(accounts_file),
         })
     }
 
@@ -85,12 +99,14 @@ impl IdentityState {
 }
 
 pub fn build_router(state: Arc<IdentityState>) -> Router {
+    let accounts_routes = account_router(state.accounts.clone());
     Router::new()
         .route("/health", get(health))
         .route("/v1/devices/register", post(register_device))
         .route("/v1/devices/{device_id}", get(get_device))
         .route("/v1/tokens/issue", post(issue_token))
         .with_state(state)
+        .merge(accounts_routes)
 }
 
 async fn health(State(state): State<Arc<IdentityState>>) -> impl IntoResponse {

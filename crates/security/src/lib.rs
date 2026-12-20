@@ -418,3 +418,46 @@ pub fn verify_update_manifest(
     }
     Ok(())
 }
+
+/// Genera un hash seguro de contraseña usando **Argon2id** con sal aleatoria del SO.
+pub fn hash_password(password: &str) -> Result<String> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+
+    if password.is_empty() {
+        return Err(SecurityError::InvalidSecretKey);
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::default();
+    let hash = argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|_| SecurityError::InvalidSecretKey)?;
+    Ok(hash.to_string())
+}
+
+/// Verifica una contraseña en texto plano contra un hash **Argon2id** almacenado.
+pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use argon2::Argon2;
+
+    let Ok(parsed_hash) = PasswordHash::new(phc_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok()
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    #[test]
+    fn argon2id_hashes_and_verifies_password() -> Result<()> {
+        let hash = hash_password("S3cur3-XisDesk!")?;
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(verify_password("S3cur3-XisDesk!", &hash));
+        assert!(!verify_password("wrong-password", &hash));
+        Ok(())
+    }
+}
