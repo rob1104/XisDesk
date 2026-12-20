@@ -16,9 +16,11 @@ services:
     environment:
       XISDESK_IDENTITY_BIND: 0.0.0.0:8443
       XISDESK_IDENTITY_DATA_FILE: /data/xisdesk_accounts.json
+      XISDESK_UPDATES_DIR: /data/updates
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - identity_data:/data
+      - ../../updates:/data/updates:ro
 
   signaling:
     build:

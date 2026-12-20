@@ -13,12 +13,14 @@ import {
   accountLogin,
   accountRegister,
   accountUpsertDevice,
+  checkForUpdate,
   connectSignaling,
   fetchBrandConfig,
   fetchDeviceInfo,
   fetchServiceEndpoints,
   fetchSystemInfo,
   getUnattendedSecurityStatus,
+  installUpdate,
   isTauriRuntime,
   registerDeviceOnline,
   type AccountPublic,
@@ -27,6 +29,7 @@ import {
   type SavedDeviceRecord,
   type SystemInfo,
   type UnattendedSecurityStatus,
+  type UpdateCheckResult,
 } from '../services/ipc'
 
 const LS_SERVER_HOST = 'xisdesk_server_host'
@@ -67,6 +70,11 @@ export const useAppStore = defineStore('app', () => {
   const accountDialogOpen = ref(false)
   const serverDialogOpen = ref(false)
   const remoteFullscreen = ref(false)
+
+  const updateInfo = ref<UpdateCheckResult | null>(null)
+  const updateDialogOpen = ref(false)
+  const updateInstalling = ref(false)
+  const updateError = ref<string | null>(null)
 
   const formattedDeviceId = computed(() => {
     const id = device.value?.device_id
@@ -201,6 +209,44 @@ export const useAppStore = defineStore('app', () => {
     await refreshSavedDevices()
   }
 
+  async function checkUpdates(silent = false): Promise<UpdateCheckResult | null> {
+    if (!isTauriRuntime()) return null
+    updateError.value = null
+    try {
+      const result = await checkForUpdate(identityUrl.value)
+      updateInfo.value = result
+      if (result.available) {
+        updateDialogOpen.value = true
+      }
+      return result
+    } catch (err) {
+      if (!silent) {
+        updateError.value = err instanceof Error ? err.message : String(err)
+      }
+      return null
+    }
+  }
+
+  async function applyUpdate(): Promise<void> {
+    const info = updateInfo.value
+    if (!info || !info.download_url) return
+    updateInstalling.value = true
+    updateError.value = null
+    try {
+      await installUpdate(
+        info.download_url,
+        info.expected_sha256,
+        info.latest_version,
+        info.is_portable,
+        identityUrl.value,
+      )
+    } catch (err) {
+      updateError.value = err instanceof Error ? err.message : String(err)
+    } finally {
+      updateInstalling.value = false
+    }
+  }
+
   async function initialize(): Promise<void> {
     applyBrandCssVariables(brand.value)
     setTheme(themeMode.value)
@@ -233,6 +279,8 @@ export const useAppStore = defineStore('app', () => {
             logout()
           })
         }
+        // Comprobar actualizaciones silenciosamente tras conectar.
+        void checkUpdates(true)
       } catch {
         serverDialogOpen.value = true
       }
@@ -261,6 +309,10 @@ export const useAppStore = defineStore('app', () => {
     accountDialogOpen,
     serverDialogOpen,
     remoteFullscreen,
+    updateInfo,
+    updateDialogOpen,
+    updateInstalling,
+    updateError,
     formattedDeviceId,
     identityUrl,
     signalingUrl,
@@ -275,6 +327,8 @@ export const useAppStore = defineStore('app', () => {
     refreshSavedDevices,
     saveDevice,
     removeSavedDevice,
+    checkUpdates,
+    applyUpdate,
     initialize,
   }
 })

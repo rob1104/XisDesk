@@ -45,7 +45,8 @@ XISDESK_SIGNALING_PUBKEY_HEX=000000000000000000000000000000000000000000000000000
 RUST_LOG=info
 EOF
 
-# 3. Levantar identity, signaling y api primero
+# 3. Asegurar carpeta de actualizaciones y levantar identity, signaling y api primero
+mkdir -p "${REPO_DIR}/updates"
 echo "==> Compilando y levantando identity, signaling y api..."
 ${DOCKER_CMD} compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" up -d --build identity signaling api
 

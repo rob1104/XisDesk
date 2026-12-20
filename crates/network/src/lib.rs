@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 pub use identity_client::{
     AccountAuthResponse, AccountPublic, DevicePublicRecord, IdentityClient, IssuedToken,
-    RegisterDevicePayload, SavedDeviceRecord, UpsertSavedDevicePayload,
+    RegisterDevicePayload, SavedDeviceRecord, UpdateReleaseManifest, UpsertSavedDevicePayload,
 };
 pub use relay_client::RelayClient;
 pub use signaling_client::SignalingClient;

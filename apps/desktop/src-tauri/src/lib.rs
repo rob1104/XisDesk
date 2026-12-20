@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod session_runner;
+mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -656,6 +657,38 @@ async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
+#[tauri::command]
+async fn check_for_update(
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+) -> Result<updater::UpdateCheckResult, String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    let current_version = env!("CARGO_PKG_VERSION");
+    updater::check_for_update_impl(&url, current_version).await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+    download_url: String,
+    expected_sha256: Option<String>,
+    latest_version: String,
+    is_portable: bool,
+) -> Result<(), String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    updater::install_update_impl(
+        &app,
+        &url,
+        &download_url,
+        expected_sha256.as_deref(),
+        &latest_version,
+        is_portable,
+    )
+    .await
+}
+
 fn config_file(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -729,7 +762,9 @@ pub fn run() {
             set_stream_quality,
             send_clipboard_text,
             send_file_over_session,
-            disconnect_session
+            disconnect_session,
+            check_for_update,
+            install_update
         ])
         .run(tauri::generate_context!());
 

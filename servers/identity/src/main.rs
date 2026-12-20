@@ -19,11 +19,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_file = std::env::var("XISDESK_IDENTITY_DATA_FILE")
         .unwrap_or_else(|_| "xisdesk_accounts.json".to_string());
+    let updates_dir =
+        std::env::var("XISDESK_UPDATES_DIR").unwrap_or_else(|_| "updates".to_string());
     let issuer_keypair = DeviceKeypair::generate();
-    let state = IdentityState::new_with_storage(issuer_keypair, Some(data_file.clone().into()));
+    let state = IdentityState::new_with_dirs(
+        issuer_keypair,
+        Some(data_file.clone().into()),
+        updates_dir.clone().into(),
+    );
     tracing::info!(
         addr = %bind_addr,
         data_file = %data_file,
+        updates_dir = %updates_dir,
         issuer_pubkey = %state.issuer_pubkey_hex(),
         "iniciando xisdesk-identity"
     );

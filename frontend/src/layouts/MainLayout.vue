@@ -62,6 +62,21 @@ async function submitServerConnect(): Promise<void> {
     serverLoading.value = false
   }
 }
+
+async function handleCheckUpdates(): Promise<void> {
+  const result = await store.checkUpdates(false)
+  if (!result) {
+    $q.notify({
+      type: 'warning',
+      message: store.updateError || 'No se pudo consultar actualizaciones.',
+    })
+  } else if (!result.available) {
+    $q.notify({
+      type: 'positive',
+      message: `Ya tienes la última versión (v${result.current_version}).`,
+    })
+  }
+}
 </script>
 
 <template>
@@ -223,6 +238,10 @@ async function submitServerConnect(): Promise<void> {
                 <q-item-section>Configuración</q-item-section>
               </q-item>
               <q-separator />
+              <q-item clickable @click="handleCheckUpdates">
+                <q-item-section avatar><q-icon name="system_update" size="18px" /></q-item-section>
+                <q-item-section>Buscar actualizaciones</q-item-section>
+              </q-item>
               <q-item clickable @click="router.push('/system')">
                 <q-item-section avatar><q-icon name="info" size="18px" /></q-item-section>
                 <q-item-section>Información del sistema</q-item-section>
@@ -337,6 +356,51 @@ async function submitServerConnect(): Promise<void> {
             label="Conectar servidor"
             :loading="serverLoading"
             @click="submitServerConnect"
+          />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
+    <!-- Diálogo de actualización disponible (instalable y portable) -->
+    <q-dialog v-model="store.updateDialogOpen" :persistent="store.updateInstalling">
+      <q-card style="min-width: 400px">
+        <q-card-section class="row items-center q-gutter-sm">
+          <q-icon name="system_update_alt" color="primary" size="28px" />
+          <div>
+            <div class="text-h6">Nueva actualización disponible</div>
+            <div v-if="store.updateInfo" class="text-caption text-grey">
+              v{{ store.updateInfo.current_version }} →
+              <strong>v{{ store.updateInfo.latest_version }}</strong>
+              <q-badge
+                outline
+                color="primary"
+                class="q-ml-xs"
+                :label="store.updateInfo.is_portable ? 'Portable' : 'Instalada'"
+              />
+            </div>
+          </div>
+        </q-card-section>
+        <q-separator />
+        <q-card-section class="column q-gutter-sm">
+          <div v-if="store.updateInfo?.notes" class="text-body2" style="white-space: pre-line">
+            {{ store.updateInfo.notes }}
+          </div>
+          <div v-else class="text-body2 text-grey">
+            Se descargará y verificará con SHA-256 antes de reiniciar XisDesk.
+          </div>
+          <q-banner v-if="store.updateError" dense rounded class="bg-negative text-white">
+            {{ store.updateError }}
+          </q-banner>
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Más tarde" :disable="store.updateInstalling" v-close-popup />
+          <q-btn
+            unelevated
+            color="primary"
+            icon="download"
+            label="Actualizar ahora"
+            :loading="store.updateInstalling"
+            @click="store.applyUpdate"
           />
         </q-card-actions>
       </q-card>

@@ -61,6 +61,23 @@ pub struct AccountAuthResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateReleaseManifest {
+    pub version: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub sha256_portable: Option<String>,
+    #[serde(default)]
+    pub portable_url: Option<String>,
+    #[serde(default)]
+    pub sha256_installer: Option<String>,
+    #[serde(default)]
+    pub installer_url: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedDeviceRecord {
     pub device_id: String,
     pub custom_name: String,
@@ -309,5 +326,61 @@ impl IdentityClient {
         }
 
         Ok(())
+    }
+
+    pub async fn fetch_latest_update(&self) -> Result<Option<UpdateReleaseManifest>> {
+        let url = format!("{}/v1/updates/latest", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(NetworkError::Protocol(format!(
+                "no se pudo consultar actualizaciones ({status}): {text}"
+            )));
+        }
+
+        let manifest = resp
+            .json::<UpdateReleaseManifest>()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))?;
+        Ok(Some(manifest))
+    }
+
+    pub async fn download_update_bytes(&self, url_or_path: &str) -> Result<Vec<u8>> {
+        let full_url = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://")
+        {
+            url_or_path.to_string()
+        } else {
+            format!("{}/{}", self.base_url, url_or_path.trim_start_matches('/'))
+        };
+
+        let resp = self
+            .http
+            .get(&full_url)
+            .send()
+            .await
+            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(NetworkError::Protocol(format!(
+                "descarga de actualización falló ({status})"
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| NetworkError::Protocol(e.to_string()))?;
+        Ok(bytes.to_vec())
     }
 }

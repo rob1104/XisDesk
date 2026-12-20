@@ -337,3 +337,33 @@ export async function listenFileTransferProgress(
     handler(event.payload),
   )
 }
+
+export interface UpdateCheckResult {
+  available: boolean
+  current_version: string
+  latest_version: string
+  notes: string
+  is_portable: boolean
+  download_url: string | null
+  expected_sha256: string | null
+}
+
+export async function checkForUpdate(identityUrl?: string): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>('check_for_update', { identityUrl: identityUrl ?? null })
+}
+
+export async function installUpdate(
+  downloadUrl: string,
+  expectedSha256: string | null,
+  latestVersion: string,
+  isPortable: boolean,
+  identityUrl?: string,
+): Promise<void> {
+  return invoke<void>('install_update', {
+    identityUrl: identityUrl ?? null,
+    downloadUrl,
+    expectedSha256,
+    latestVersion,
+    isPortable,
+  })
+}
