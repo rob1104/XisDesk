@@ -1,28 +1,38 @@
-//! Bucle en vivo de Host (captura + SendInput) y Controlador (recepción de frames + envío de entrada)
-//! sobre el Relay ciego UDP de XisDesk.
+//! Bucle en vivo de Host y Controlador sobre el Relay ciego UDP de XisDesk:
+//! - Video JPEG con calidad/resolución/FPS ajustables en vivo.
+//! - Múltiples monitores (enumeración y cambio en caliente).
+//! - Entrada remota (`SendInput`).
+//! - Portapapeles bidireccional de texto.
+//! - Transferencia bidireccional de archivos en chunks con verificación SHA-256.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use xisdesk_capture::{
     encode_raw_frame_to_jpeg, pack_relay_video_packet, unpack_relay_video_packet, CaptureBackend,
-    RELAY_MSG_INPUT_EVENT, RELAY_MSG_VIDEO_JPEG,
+    MonitorInfo, SessionControlCommand, RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG,
+    RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_JPEG,
 };
+use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
 use xisdesk_network::RelayClient;
 use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
 use xisdesk_protocol::PeerRole;
+use xisdesk_security::sha256_hex;
 
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 960;
 const DEFAULT_JPEG_QUALITY: u8 = 55;
-const HOST_CAPTURE_INTERVAL_MS: u64 = 100; // ~10 FPS iniciales estables en LAN/Wi-Fi
+const DEFAULT_FPS: u8 = 10;
+const UDP_FILE_CHUNK_SIZE: usize = 24_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteFrameEvent {
@@ -39,6 +49,47 @@ pub struct SessionStatusEvent {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardTextPayload {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileTransferProgressEvent {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub direction: String, // "send" | "receive"
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub percent: f32,
+    pub status: String, // "in_progress" | "completed" | "error"
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HostStreamSettings {
+    selected_monitor: u32,
+    max_width: u32,
+    jpeg_quality: u8,
+    fps: u8,
+}
+
+impl Default for HostStreamSettings {
+    fn default() -> Self {
+        Self {
+            selected_monitor: 0,
+            max_width: DEFAULT_MAX_JPEG_WIDTH,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            fps: DEFAULT_FPS,
+        }
+    }
+}
+
+struct PendingFile {
+    relative_path: String,
+    receiver: TransferReceiver,
+}
+
 /// Controla el ciclo de vida de la sesión activa en segundo plano.
 pub struct ActiveSession {
     pub stop_flag: Arc<AtomicBool>,
@@ -49,6 +100,154 @@ pub struct ActiveSession {
 impl ActiveSession {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+fn encode_tagged_json<T: Serialize>(tag: u8, value: &T) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let mut packet = Vec::with_capacity(1 + json.len());
+    packet.push(tag);
+    packet.extend_from_slice(&json);
+    Ok(packet)
+}
+
+fn save_received_file(app: &AppHandle, relative_path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let safe_rel = sanitize_relative_path(relative_path).map_err(|e| e.to_string())?;
+    let base_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| format!("no se pudo resolver carpeta de descargas: {e}"))?
+        .join("XisDesk");
+    let target = base_dir.join(safe_rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn handle_incoming_file_msg(
+    app: &AppHandle,
+    pending: &mut HashMap<Uuid, PendingFile>,
+    msg: FileTransferMessage,
+) {
+    match msg {
+        FileTransferMessage::Offer {
+            transfer_id,
+            relative_path,
+            total_bytes,
+            sha256_hex: expected_hash,
+            ..
+        } => {
+            let receiver = TransferReceiver::new(transfer_id, total_bytes, expected_hash);
+            pending.insert(
+                transfer_id,
+                PendingFile {
+                    relative_path: relative_path.clone(),
+                    receiver,
+                },
+            );
+            let _ = app.emit(
+                "file-transfer-progress",
+                FileTransferProgressEvent {
+                    transfer_id: transfer_id.to_string(),
+                    file_name: relative_path,
+                    direction: "receive".to_string(),
+                    bytes_transferred: 0,
+                    total_bytes,
+                    percent: 0.0,
+                    status: "in_progress".to_string(),
+                    detail: None,
+                },
+            );
+        }
+        FileTransferMessage::Chunk {
+            transfer_id,
+            offset,
+            data,
+        } => {
+            if let Some(entry) = pending.get_mut(&transfer_id) {
+                if let Ok(progress) = entry.receiver.push_chunk(offset, &data) {
+                    let _ = app.emit(
+                        "file-transfer-progress",
+                        FileTransferProgressEvent {
+                            transfer_id: transfer_id.to_string(),
+                            file_name: entry.relative_path.clone(),
+                            direction: "receive".to_string(),
+                            bytes_transferred: progress.bytes_transferred,
+                            total_bytes: progress.total_bytes,
+                            percent: progress.percent,
+                            status: "in_progress".to_string(),
+                            detail: None,
+                        },
+                    );
+                }
+            }
+        }
+        FileTransferMessage::Complete { transfer_id, .. } => {
+            if let Some(entry) = pending.remove(&transfer_id) {
+                let total = entry.receiver.expected_bytes;
+                match entry
+                    .receiver
+                    .finalize_and_verify()
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| save_received_file(app, &entry.relative_path, &bytes))
+                {
+                    Ok(saved_path) => {
+                        let _ = app.emit(
+                            "file-transfer-progress",
+                            FileTransferProgressEvent {
+                                transfer_id: transfer_id.to_string(),
+                                file_name: entry.relative_path,
+                                direction: "receive".to_string(),
+                                bytes_transferred: total,
+                                total_bytes: total,
+                                percent: 100.0,
+                                status: "completed".to_string(),
+                                detail: Some(saved_path.display().to_string()),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = app.emit(
+                            "file-transfer-progress",
+                            FileTransferProgressEvent {
+                                transfer_id: transfer_id.to_string(),
+                                file_name: entry.relative_path,
+                                direction: "receive".to_string(),
+                                bytes_transferred: 0,
+                                total_bytes: total,
+                                percent: 0.0,
+                                status: "error".to_string(),
+                                detail: Some(err),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        FileTransferMessage::Cancel {
+            transfer_id,
+            reason,
+        } => {
+            if let Some(entry) = pending.remove(&transfer_id) {
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    FileTransferProgressEvent {
+                        transfer_id: transfer_id.to_string(),
+                        file_name: entry.relative_path,
+                        direction: "receive".to_string(),
+                        bytes_transferred: 0,
+                        total_bytes: entry.receiver.expected_bytes,
+                        percent: 0.0,
+                        status: "error".to_string(),
+                        detail: Some(reason),
+                    },
+                );
+            }
+        }
+        FileTransferMessage::ResumeRequest { .. } => {}
     }
 }
 
@@ -104,15 +303,39 @@ pub async fn start_relay_session(
     })
 }
 
+async fn send_monitor_list(relay: &RelayClient) {
+    let monitors: Vec<MonitorInfo> = WindowsDxgiCapture::new()
+        .list_monitors()
+        .unwrap_or_default();
+    if let Ok(packet) = encode_tagged_json(RELAY_MSG_MONITOR_LIST, &monitors) {
+        let _ = relay.send_opaque(&packet).await;
+    }
+}
+
 fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<AtomicBool>) {
+    let settings = Arc::new(Mutex::new(HostStreamSettings::default()));
+
+    // Enviar lista inicial de monitores al controlador.
+    let relay_mon = relay.clone();
+    tokio::spawn(async move {
+        send_monitor_list(&relay_mon).await;
+    });
+
     // Tarea de captura y envío de frames JPEG al controlador.
     let relay_tx = relay.clone();
     let stop_tx = stop_flag.clone();
     let app_tx = app.clone();
+    let settings_tx = settings.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
         while !stop_tx.load(Ordering::SeqCst) {
+            let current = settings_tx
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+
             let captured = tokio::task::spawn_blocking(move || {
+                let _ = capture.select_monitor(current.selected_monitor);
                 let res = capture.capture_frame();
                 (capture, res)
             })
@@ -127,11 +350,7 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                 Ok(raw) => {
                     let orig_w = raw.width;
                     let orig_h = raw.height;
-                    match encode_raw_frame_to_jpeg(
-                        &raw,
-                        DEFAULT_MAX_JPEG_WIDTH,
-                        DEFAULT_JPEG_QUALITY,
-                    ) {
+                    match encode_raw_frame_to_jpeg(&raw, current.max_width, current.jpeg_quality) {
                         Ok(jpeg) => {
                             let packet = pack_relay_video_packet(orig_w, orig_h, &jpeg);
                             if let Err(err) = relay_tx.send_opaque(&packet).await {
@@ -157,28 +376,79 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                 }
             }
 
-            tokio::time::sleep(Duration::from_millis(HOST_CAPTURE_INTERVAL_MS)).await;
+            let delay_ms = (1000u64 / u64::from(current.fps.clamp(1, 30))).max(33);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     });
 
-    // Tarea de recepción de eventos de entrada (mouse/teclado) -> SendInput.
+    // Tarea de recepción: entrada (`SendInput`), control de calidad/monitor, portapapeles y archivos.
     let stop_rx = stop_flag;
+    let app_rx = app;
+    let relay_rx = relay;
     tokio::spawn(async move {
         let mut input = WindowsSendInput::new();
+        let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         while !stop_rx.load(Ordering::SeqCst) {
-            match relay.recv_opaque(Duration::from_millis(500)).await {
+            match relay_rx.recv_opaque(Duration::from_millis(500)).await {
                 Ok(packet) => {
-                    if packet.len() > 1 && packet[0] == RELAY_MSG_INPUT_EVENT {
-                        if let Ok(event) = serde_json::from_slice::<InputEvent>(&packet[1..]) {
-                            if let Err(err) = input.inject(&event) {
-                                tracing::warn!(error = %err, "error al inyectar evento SendInput");
+                    if packet.len() <= 1 {
+                        continue;
+                    }
+                    match packet[0] {
+                        RELAY_MSG_INPUT_EVENT => {
+                            if let Ok(event) = serde_json::from_slice::<InputEvent>(&packet[1..]) {
+                                if let Err(err) = input.inject(&event) {
+                                    tracing::warn!(error = %err, "error al inyectar evento SendInput");
+                                }
                             }
                         }
+                        RELAY_MSG_SESSION_CONTROL => {
+                            if let Ok(cmd) =
+                                serde_json::from_slice::<SessionControlCommand>(&packet[1..])
+                            {
+                                match cmd {
+                                    SessionControlCommand::SelectMonitor { monitor_id } => {
+                                        if let Ok(mut g) = settings.lock() {
+                                            g.selected_monitor = monitor_id;
+                                        }
+                                    }
+                                    SessionControlCommand::SetQuality {
+                                        max_width,
+                                        jpeg_quality,
+                                        fps,
+                                    } => {
+                                        if let Ok(mut g) = settings.lock() {
+                                            g.max_width = max_width.clamp(480, 1280);
+                                            g.jpeg_quality = jpeg_quality.clamp(25, 85);
+                                            g.fps = fps.clamp(1, 30);
+                                        }
+                                    }
+                                    SessionControlCommand::RequestMonitors => {
+                                        send_monitor_list(&relay_rx).await;
+                                    }
+                                }
+                            }
+                        }
+                        RELAY_MSG_CLIPBOARD_TEXT => {
+                            if let Ok(clip) =
+                                serde_json::from_slice::<ClipboardTextPayload>(&packet[1..])
+                            {
+                                let _ = app_rx.emit("remote-clipboard", clip);
+                            }
+                        }
+                        RELAY_MSG_FILE_MSG => {
+                            if let Ok(msg) =
+                                serde_json::from_slice::<FileTransferMessage>(&packet[1..])
+                            {
+                                handle_incoming_file_msg(&app_rx, &mut pending_files, msg);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Err(xisdesk_network::NetworkError::Timeout) => {}
                 Err(err) => {
-                    tracing::warn!(error = %err, "error recibiendo entrada desde relay");
+                    tracing::warn!(error = %err, "error recibiendo desde relay");
                 }
             }
         }
@@ -187,27 +457,64 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
 
 fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<AtomicBool>) {
     tokio::spawn(async move {
+        let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
+        // Solicitar lista de monitores por si se perdió el paquete inicial.
+        if let Ok(req) = encode_tagged_json(
+            RELAY_MSG_SESSION_CONTROL,
+            &SessionControlCommand::RequestMonitors,
+        ) {
+            let _ = relay.send_opaque(&req).await;
+        }
+
         while !stop_flag.load(Ordering::SeqCst) {
             match relay.recv_opaque(Duration::from_millis(500)).await {
                 Ok(packet) => {
-                    if !packet.is_empty() && packet[0] == RELAY_MSG_VIDEO_JPEG {
-                        if let Ok((width, height, jpeg_bytes)) = unpack_relay_video_packet(&packet)
-                        {
-                            let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
-                            let _ = app.emit(
-                                "remote-frame",
-                                RemoteFrameEvent {
-                                    jpeg_base64,
-                                    width,
-                                    height,
-                                },
-                            );
+                    if packet.is_empty() {
+                        continue;
+                    }
+                    match packet[0] {
+                        RELAY_MSG_VIDEO_JPEG => {
+                            if let Ok((width, height, jpeg_bytes)) =
+                                unpack_relay_video_packet(&packet)
+                            {
+                                let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
+                                let _ = app.emit(
+                                    "remote-frame",
+                                    RemoteFrameEvent {
+                                        jpeg_base64,
+                                        width,
+                                        height,
+                                    },
+                                );
+                            }
                         }
+                        RELAY_MSG_MONITOR_LIST => {
+                            if let Ok(monitors) =
+                                serde_json::from_slice::<Vec<MonitorInfo>>(&packet[1..])
+                            {
+                                let _ = app.emit("remote-monitors", monitors);
+                            }
+                        }
+                        RELAY_MSG_CLIPBOARD_TEXT => {
+                            if let Ok(clip) =
+                                serde_json::from_slice::<ClipboardTextPayload>(&packet[1..])
+                            {
+                                let _ = app.emit("remote-clipboard", clip);
+                            }
+                        }
+                        RELAY_MSG_FILE_MSG => {
+                            if let Ok(msg) =
+                                serde_json::from_slice::<FileTransferMessage>(&packet[1..])
+                            {
+                                handle_incoming_file_msg(&app, &mut pending_files, msg);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Err(xisdesk_network::NetworkError::Timeout) => {}
                 Err(err) => {
-                    tracing::warn!(error = %err, "error recibiendo frame desde relay");
+                    tracing::warn!(error = %err, "error recibiendo desde relay");
                 }
             }
         }
@@ -216,9 +523,113 @@ fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc
 
 /// Envía un `InputEvent` del controlador al host remoto por el Relay ciego.
 pub async fn send_input_via_relay(relay: &RelayClient, event: &InputEvent) -> Result<(), String> {
-    let json = serde_json::to_vec(event).map_err(|e| e.to_string())?;
-    let mut packet = Vec::with_capacity(1 + json.len());
-    packet.push(RELAY_MSG_INPUT_EVENT);
-    packet.extend_from_slice(&json);
+    let packet = encode_tagged_json(RELAY_MSG_INPUT_EVENT, event)?;
     relay.send_opaque(&packet).await.map_err(|e| e.to_string())
+}
+
+/// Envía un comando de control en vivo (`SelectMonitor`, `SetQuality`, `RequestMonitors`).
+pub async fn send_control_via_relay(
+    relay: &RelayClient,
+    cmd: &SessionControlCommand,
+) -> Result<(), String> {
+    let packet = encode_tagged_json(RELAY_MSG_SESSION_CONTROL, cmd)?;
+    relay.send_opaque(&packet).await.map_err(|e| e.to_string())
+}
+
+/// Envía texto de portapapeles al par remoto.
+pub async fn send_clipboard_via_relay(relay: &RelayClient, text: String) -> Result<(), String> {
+    let packet = encode_tagged_json(RELAY_MSG_CLIPBOARD_TEXT, &ClipboardTextPayload { text })?;
+    relay.send_opaque(&packet).await.map_err(|e| e.to_string())
+}
+
+/// Envía un archivo por chunks de `24 KB` con verificación SHA-256 al final.
+pub async fn send_file_via_relay(
+    app: &AppHandle,
+    relay: &RelayClient,
+    file_path: &str,
+) -> Result<String, String> {
+    let path = PathBuf::from(file_path);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "nombre de archivo inválido".to_string())?
+        .to_string();
+
+    let data = std::fs::read(&path).map_err(|e| format!("no se pudo leer archivo: {e}"))?;
+    let total_bytes = data.len() as u64;
+    let hash = sha256_hex(&data);
+    let transfer_id = Uuid::now_v7();
+
+    let offer = FileTransferMessage::Offer {
+        transfer_id,
+        relative_path: file_name.clone(),
+        total_bytes,
+        sha256_hex: hash.clone(),
+        is_sensitive: false,
+    };
+    relay
+        .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &offer)?)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + UDP_FILE_CHUNK_SIZE).min(data.len());
+        let chunk = FileTransferMessage::Chunk {
+            transfer_id,
+            offset: offset as u64,
+            data: data[offset..end].to_vec(),
+        };
+        relay
+            .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &chunk)?)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        offset = end;
+        let percent = if total_bytes == 0 {
+            100.0
+        } else {
+            ((offset as f64 / total_bytes as f64) * 100.0) as f32
+        };
+        let _ = app.emit(
+            "file-transfer-progress",
+            FileTransferProgressEvent {
+                transfer_id: transfer_id.to_string(),
+                file_name: file_name.clone(),
+                direction: "send".to_string(),
+                bytes_transferred: offset as u64,
+                total_bytes,
+                percent,
+                status: "in_progress".to_string(),
+                detail: None,
+            },
+        );
+        // Pequeña pausa para evitar saturar el socket UDP local/LAN.
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+
+    let complete = FileTransferMessage::Complete {
+        transfer_id,
+        verified_sha256_hex: hash,
+    };
+    relay
+        .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &complete)?)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let _ = app.emit(
+        "file-transfer-progress",
+        FileTransferProgressEvent {
+            transfer_id: transfer_id.to_string(),
+            file_name,
+            direction: "send".to_string(),
+            bytes_transferred: total_bytes,
+            total_bytes,
+            percent: 100.0,
+            status: "completed".to_string(),
+            detail: None,
+        },
+    );
+
+    Ok(transfer_id.to_string())
 }

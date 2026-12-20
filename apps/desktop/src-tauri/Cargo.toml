@@ -23,8 +23,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 xisdesk-capture = { path = "../../../crates/capture" }
+xisdesk-clipboard = { path = "../../../crates/clipboard" }
 xisdesk-core = { path = "../../../crates/core" }
 xisdesk-device = { path = "../../../crates/device" }
+xisdesk-file-transfer = { path = "../../../crates/file-transfer" }
 xisdesk-input = { path = "../../../crates/input" }
 xisdesk-network = { path = "../../../crates/network" }
 xisdesk-platform-windows = { path = "../../../crates/platform-windows" }

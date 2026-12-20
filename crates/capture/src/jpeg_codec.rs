@@ -13,6 +13,25 @@ use crate::{CaptureError, PixelFormat, RawFrame, Result};
 pub const MAX_UDP_JPEG_PACKET_LEN: usize = 60_000;
 pub const RELAY_MSG_VIDEO_JPEG: u8 = 0x10;
 pub const RELAY_MSG_INPUT_EVENT: u8 = 0x11;
+pub const RELAY_MSG_MONITOR_LIST: u8 = 0x12;
+pub const RELAY_MSG_SESSION_CONTROL: u8 = 0x13;
+pub const RELAY_MSG_CLIPBOARD_TEXT: u8 = 0x14;
+pub const RELAY_MSG_FILE_MSG: u8 = 0x15;
+
+/// Comandos de control de sesión en vivo enviados del controlador al host.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionControlCommand {
+    SelectMonitor {
+        monitor_id: u32,
+    },
+    SetQuality {
+        max_width: u32,
+        jpeg_quality: u8,
+        fps: u8,
+    },
+    RequestMonitors,
+}
 
 /// Convierte un `RawFrame` (`BGRA8` o `RGBA8`) a JPEG redimensionado que quepa en `MAX_UDP_JPEG_PACKET_LEN`.
 /// Devuelve `(ancho_remoto_original, alto_remoto_original, bytes_jpeg)`.

@@ -266,8 +266,74 @@ export async function listenSessionRejected(
   )
 }
 
+export interface MonitorInfo {
+  id: number
+  name: string
+  width: number
+  height: number
+  offset_x: number
+  offset_y: number
+  is_primary: boolean
+  refresh_rate_hz: number
+}
+
+export interface ClipboardTextPayload {
+  text: string
+}
+
+export interface FileTransferProgressEvent {
+  transfer_id: string
+  file_name: string
+  direction: 'send' | 'receive'
+  bytes_transferred: number
+  total_bytes: number
+  percent: number
+  status: 'in_progress' | 'completed' | 'error'
+  detail: string | null
+}
+
+export async function selectRemoteMonitor(monitorId: number): Promise<void> {
+  return invoke<void>('select_remote_monitor', { monitorId })
+}
+
+export async function setStreamQuality(
+  maxWidth: number,
+  jpegQuality: number,
+  fps: number,
+): Promise<void> {
+  return invoke<void>('set_stream_quality', { maxWidth, jpegQuality, fps })
+}
+
+export async function sendClipboardText(text: string): Promise<void> {
+  return invoke<void>('send_clipboard_text', { text })
+}
+
+export async function sendFileOverSession(filePath: string): Promise<string> {
+  return invoke<string>('send_file_over_session', { filePath })
+}
+
 export async function listenSessionStatus(
   handler: (payload: SessionStatusEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<SessionStatusEvent>('session-status', (event) => handler(event.payload))
+}
+
+export async function listenRemoteMonitors(
+  handler: (payload: MonitorInfo[]) => void,
+): Promise<UnlistenFn> {
+  return listen<MonitorInfo[]>('remote-monitors', (event) => handler(event.payload))
+}
+
+export async function listenRemoteClipboard(
+  handler: (payload: ClipboardTextPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ClipboardTextPayload>('remote-clipboard', (event) => handler(event.payload))
+}
+
+export async function listenFileTransferProgress(
+  handler: (payload: FileTransferProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<FileTransferProgressEvent>('file-transfer-progress', (event) =>
+    handler(event.payload),
+  )
 }

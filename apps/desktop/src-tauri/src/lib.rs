@@ -17,11 +17,13 @@ use xisdesk_network::{
     AccountAuthResponse, DevicePublicRecord, IdentityClient, RegisterDevicePayload,
     SavedDeviceRecord, SignalingClient, UpsertSavedDevicePayload,
 };
+use xisdesk_capture::SessionControlCommand;
 use xisdesk_protocol::{SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use xisdesk_security::{generate_nonce_hex, hash_password, verify_password, DeviceKeypair};
 
 use crate::session_runner::{
-    send_input_via_relay, start_relay_session, ActiveSession, SessionStatusEvent,
+    send_clipboard_via_relay, send_control_via_relay, send_file_via_relay, send_input_via_relay,
+    start_relay_session, ActiveSession, SessionStatusEvent,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -569,6 +571,74 @@ async fn send_input_event(state: State<'_, AppState>, event: InputEvent) -> Resu
 }
 
 #[tauri::command]
+async fn select_remote_monitor(
+    state: State<'_, AppState>,
+    monitor_id: u32,
+) -> Result<(), String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_control_via_relay(&relay, &SessionControlCommand::SelectMonitor { monitor_id }).await
+}
+
+#[tauri::command]
+async fn set_stream_quality(
+    state: State<'_, AppState>,
+    max_width: u32,
+    jpeg_quality: u8,
+    fps: u8,
+) -> Result<(), String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_control_via_relay(
+        &relay,
+        &SessionControlCommand::SetQuality {
+            max_width,
+            jpeg_quality,
+            fps,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn send_clipboard_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_clipboard_via_relay(&relay, text).await
+}
+
+#[tauri::command]
+async fn send_file_over_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<String, String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_file_via_relay(&app, &relay, &file_path).await
+}
+
+#[tauri::command]
 async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.active_session.lock().await;
     if let Some(session) = guard.take() {
@@ -655,6 +725,10 @@ pub fn run() {
             accept_incoming_session,
             reject_incoming_session,
             send_input_event,
+            select_remote_monitor,
+            set_stream_quality,
+            send_clipboard_text,
+            send_file_over_session,
             disconnect_session
         ])
         .run(tauri::generate_context!());

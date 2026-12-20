@@ -5,7 +5,8 @@ pub mod jpeg_codec;
 
 pub use jpeg_codec::{
     encode_raw_frame_to_jpeg, pack_relay_video_packet, unpack_relay_video_packet,
-    MAX_UDP_JPEG_PACKET_LEN, RELAY_MSG_INPUT_EVENT, RELAY_MSG_VIDEO_JPEG,
+    SessionControlCommand, MAX_UDP_JPEG_PACKET_LEN, RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG,
+    RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_JPEG,
 };
 
 use serde::{Deserialize, Serialize};
