@@ -1,16 +1,71 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
+import { useRouter } from 'vue-router'
+import type { UnlistenFn } from '@tauri-apps/api/event'
 import { useAppStore } from '../stores/appStore'
-import { registerDeviceOnline, validateRemoteId } from '../services/ipc'
+import {
+  acceptIncomingSession,
+  connectSignaling,
+  listenIncomingSession,
+  listenSessionRejected,
+  listenSessionStatus,
+  registerDeviceOnline,
+  rejectIncomingSession,
+  requestRemoteSession,
+  type IncomingSessionEvent,
+} from '../services/ipc'
 
 const $q = useQuasar()
+const router = useRouter()
 const store = useAppStore()
+
+const serverHost = ref('127.0.0.1')
 const remoteId = ref('')
 const statusMessage = ref<string | null>(null)
 const statusError = ref<string | null>(null)
-const registering = ref(false)
-const registeredOnline = ref(false)
+const connectingServer = ref(false)
+const onlineConnected = ref(false)
+const incoming = ref<IncomingSessionEvent | null>(null)
+
+const unlisteners: UnlistenFn[] = []
+
+onMounted(async () => {
+  if (!store.runtimeAvailable) return
+  unlisteners.push(
+    await listenIncomingSession((ev) => {
+      incoming.value = ev
+      $q.notify({
+        type: 'info',
+        message: `Solicitud de conexión entrante de ${ev.controller_device_id}`,
+      })
+    }),
+  )
+  unlisteners.push(
+    await listenSessionRejected((ev) => {
+      statusError.value = `Sesión rechazada: ${ev.reason}`
+    }),
+  )
+  unlisteners.push(
+    await listenSessionStatus((ev) => {
+      if (ev.state === 'active' && ev.role === 'controller') {
+        void router.push('/remote')
+      } else if (ev.state === 'active' && ev.role === 'host') {
+        statusMessage.value = 'Sesión activa: compartiendo tu pantalla.'
+      } else if (ev.state === 'error' && ev.detail) {
+        statusError.value = ev.detail
+      } else if (ev.state === 'signaling_disconnected') {
+        onlineConnected.value = false
+      }
+    }),
+  )
+})
+
+onBeforeUnmount(() => {
+  for (const unlisten of unlisteners) {
+    unlisten()
+  }
+})
 
 async function copyDeviceId(): Promise<void> {
   if (!store.device?.device_id) return
@@ -22,23 +77,56 @@ async function copyDeviceId(): Promise<void> {
   }
 }
 
-async function handleRegisterOnline(): Promise<void> {
+async function handleConnectServer(): Promise<void> {
   statusError.value = null
   statusMessage.value = null
   if (!store.runtimeAvailable) {
     statusError.value = 'El runtime nativo Tauri no está activo en esta vista previa.'
     return
   }
-  registering.value = true
+
+  const host = serverHost.value.trim()
+  if (!host) {
+    statusError.value = 'Introduce la IP o dominio del servidor.'
+    return
+  }
+
+  connectingServer.value = true
   try {
-    const rec = await registerDeviceOnline()
-    registeredOnline.value = true
-    statusMessage.value = `Equipo registrado en el servidor de identidad (${rec.device_id}).`
+    const idUrl = `http://${host}:8443`
+    const sigUrl = `ws://${host}:8444/ws`
+    await registerDeviceOnline(idUrl)
+    await connectSignaling(sigUrl)
+    onlineConnected.value = true
+    statusMessage.value = `En línea y listo en ${host} (Identity + Signaling).`
   } catch (err) {
-    registeredOnline.value = false
+    onlineConnected.value = false
     statusError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    registering.value = false
+    connectingServer.value = false
+  }
+}
+
+async function handleAccept(): Promise<void> {
+  if (!incoming.value) return
+  const ev = incoming.value
+  incoming.value = null
+  try {
+    await acceptIncomingSession(ev.session_id)
+    statusMessage.value = `Conexión aceptada. Compartiendo pantalla con ${ev.controller_device_id}.`
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function handleReject(): Promise<void> {
+  if (!incoming.value) return
+  const ev = incoming.value
+  incoming.value = null
+  try {
+    await rejectIncomingSession(ev.session_id, 'Rechazada por el usuario')
+  } catch (err) {
+    statusError.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -52,8 +140,8 @@ async function handleConnect(): Promise<void> {
   }
 
   try {
-    const normalized = await validateRemoteId(remoteId.value)
-    statusMessage.value = `ID validado (${normalized}). Registra ambos equipos en el servidor para iniciar sesión P2P/Relay.`
+    const sessionId = await requestRemoteSession(remoteId.value)
+    statusMessage.value = `Solicitud enviada (sesión ${sessionId.slice(0, 8)}…). Esperando aceptación.`
   } catch (err) {
     statusError.value = err instanceof Error ? err.message : String(err)
   }
@@ -62,6 +150,18 @@ async function handleConnect(): Promise<void> {
 
 <template>
   <div class="column q-gutter-lg">
+    <q-banner v-if="incoming" rounded class="bg-primary text-white">
+      <template #avatar>
+        <q-icon name="screen_share" />
+      </template>
+      El equipo <strong>{{ incoming.controller_device_id }}</strong> solicita ver y controlar tu
+      escritorio.
+      <template #action>
+        <q-btn flat color="white" label="Rechazar" @click="handleReject" />
+        <q-btn unelevated color="positive" label="Aceptar" @click="handleAccept" />
+      </template>
+    </q-banner>
+
     <div class="row q-col-gutter-lg">
       <div class="col-12 col-md-5">
         <q-card flat bordered>
@@ -81,36 +181,50 @@ async function handleConnect(): Promise<void> {
               />
             </div>
             <div class="text-caption text-grey q-mt-sm">
-              {{ store.device ? store.device.display_name : 'Identidad disponible al iniciar en Tauri' }}
+              {{
+                store.device ? store.device.display_name : 'Identidad disponible al iniciar en Tauri'
+              }}
             </div>
           </q-card-section>
           <q-separator />
-          <q-card-section class="row items-center justify-between q-gutter-sm text-caption">
-            <div class="row items-center q-gutter-xs">
+          <q-card-section class="column q-gutter-sm">
+            <div class="row q-col-gutter-sm items-center">
+              <div class="col">
+                <q-input
+                  v-model="serverHost"
+                  dense
+                  outlined
+                  label="IP o host del servidor"
+                  placeholder="192.168.1.50"
+                />
+              </div>
+              <div class="col-auto">
+                <q-btn
+                  unelevated
+                  color="primary"
+                  :label="onlineConnected ? 'Reconectar' : 'Conectar servidor'"
+                  :loading="connectingServer"
+                  :disable="!store.runtimeAvailable"
+                  @click="handleConnectServer"
+                />
+              </div>
+            </div>
+            <div class="row items-center q-gutter-xs text-caption">
               <q-icon
                 name="circle"
                 size="10px"
-                :color="registeredOnline ? 'positive' : store.runtimeAvailable ? 'info' : 'warning'"
+                :color="onlineConnected ? 'positive' : store.runtimeAvailable ? 'info' : 'warning'"
               />
               <span>
                 {{
-                  registeredOnline
-                    ? 'Registrado en Identity Server'
+                  onlineConnected
+                    ? `En línea en ${serverHost} · Esperando conexiones`
                     : store.runtimeAvailable
-                      ? 'Núcleo local listo · Sin registrar'
-                      : 'Esperando entorno de escritorio Tauri 2'
+                      ? 'Sin conectar al servidor de señalización'
+                      : 'Vista previa web (sin Tauri 2)'
                 }}
               </span>
             </div>
-            <q-btn
-              flat
-              dense
-              color="primary"
-              label="Registrar"
-              :loading="registering"
-              :disable="!store.runtimeAvailable"
-              @click="handleRegisterOnline"
-            />
           </q-card-section>
         </q-card>
       </div>
@@ -157,8 +271,8 @@ async function handleConnect(): Promise<void> {
           <q-card-section>
             <div class="text-subtitle1 text-weight-medium">Dispositivos registrados</div>
             <div class="text-body2 text-grey q-mt-sm">
-              Aún no hay dispositivos sincronizados. La libreta empresarial se habilitará con
-              <code>servers/identity</code> y <code>servers/api</code> (Fases 3 y 6).
+              La libreta empresarial se sincroniza con <code>servers/identity</code> y
+              <code>servers/api</code>.
             </div>
           </q-card-section>
         </q-card>

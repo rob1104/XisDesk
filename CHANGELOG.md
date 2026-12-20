@@ -9,6 +9,9 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 - Prueba de integración real extremo a extremo `servers/signaling/tests/e2e_session.rs` (`Identity` + `Signaling` + `Relay` ciego UDP intercambiando payloads en ambas direcciones).
 - Comando IPC `register_device_online` en `apps/desktop/src-tauri` y botón real **Registrar** en `frontend/src/pages/HomePage.vue`.
 - Backends nativos Win32 (`#[cfg(windows)]` con `windows` 0.58) en `crates/platform-windows`: `win_input.rs` (`SendInput` real para mouse, rueda, teclado y atajos) y `win_capture.rs` (`EnumDisplayMonitors` + captura BGRA8 `BitBlt` inicial).
+- Codificador JPEG en Rust puro (`crates/capture/src/jpeg_codec.rs`) ajustado a `<= 60 KB` para transmisión directa por `servers/relay` UDP sin dependencias C++.
+- Bucle completo Host/Controlador en `apps/desktop/src-tauri/src/session_runner.rs` (captura + JPEG + `SendInput` en Host; recepción de frames + eventos de mouse/rueda/atajos en Controlador).
+- Interfaz en vivo en `HomePage.vue` (IP de servidor LAN, conectar, aceptar/rechazar entrante) y `RemoteSessionPage.vue` (renderizado de frames reales, control de mouse/rueda/atajos y desconexión).
 
 ## [0.8.0-phase8] — 2026-12-19
 
