@@ -1,7 +1,14 @@
-//! Tipos base de red, transporte y candidatos P2P/Relay.
-//! La implementación QUIC (`quinn`) y NAT traversal se añadirá en la Fase 3.
+//! Clientes reales de red y tipos base de transporte P2P/Relay para XisDesk.
+
+pub mod identity_client;
+pub mod relay_client;
+pub mod signaling_client;
 
 use std::net::SocketAddr;
+
+pub use identity_client::{DevicePublicRecord, IdentityClient, IssuedToken, RegisterDevicePayload};
+pub use relay_client::RelayClient;
+pub use signaling_client::SignalingClient;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -13,6 +20,9 @@ pub type Result<T> = std::result::Result<T, NetworkError>;
 pub enum NetworkError {
     #[error("no se pudo conectar al endpoint: {0}")]
     ConnectFailed(String),
+
+    #[error("error de protocolo de red: {0}")]
+    Protocol(String),
 
     #[error("tiempo de espera agotado al negociar transporte")]
     Timeout,

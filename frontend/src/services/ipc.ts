@@ -51,6 +51,19 @@ export async function fetchServiceEndpoints(): Promise<AppConfig> {
   return invoke<AppConfig>('get_service_endpoints')
 }
 
+export interface DevicePublicRecord {
+  device_id: string
+  display_name: string
+  public_key_hex: string
+  os_name: string
+  client_version: string
+  revoked: boolean
+}
+
 export async function validateRemoteId(remoteId: string): Promise<string> {
   return invoke<string>('validate_remote_id', { remoteId })
+}
+
+export async function registerDeviceOnline(identityUrl?: string): Promise<DevicePublicRecord> {
+  return invoke<DevicePublicRecord>('register_device_online', { identityUrl: identityUrl ?? null })
 }

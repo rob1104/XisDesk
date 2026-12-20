@@ -19,3 +19,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 xisdesk-protocol.workspace = true
 xisdesk-security.workspace = true
+
+[dev-dependencies]
+xisdesk-identity = { path = "../identity" }
+xisdesk-network.workspace = true
+xisdesk-relay = { path = "../relay" }

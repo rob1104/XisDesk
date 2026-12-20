@@ -2,13 +2,15 @@
 import { ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useAppStore } from '../stores/appStore'
-import { validateRemoteId } from '../services/ipc'
+import { registerDeviceOnline, validateRemoteId } from '../services/ipc'
 
 const $q = useQuasar()
 const store = useAppStore()
 const remoteId = ref('')
 const statusMessage = ref<string | null>(null)
 const statusError = ref<string | null>(null)
+const registering = ref(false)
+const registeredOnline = ref(false)
 
 async function copyDeviceId(): Promise<void> {
   if (!store.device?.device_id) return
@@ -17,6 +19,26 @@ async function copyDeviceId(): Promise<void> {
     $q.notify({ type: 'positive', message: 'ID copiado al portapapeles' })
   } catch {
     $q.notify({ type: 'warning', message: 'No se pudo acceder al portapapeles' })
+  }
+}
+
+async function handleRegisterOnline(): Promise<void> {
+  statusError.value = null
+  statusMessage.value = null
+  if (!store.runtimeAvailable) {
+    statusError.value = 'El runtime nativo Tauri no está activo en esta vista previa.'
+    return
+  }
+  registering.value = true
+  try {
+    const rec = await registerDeviceOnline()
+    registeredOnline.value = true
+    statusMessage.value = `Equipo registrado en el servidor de identidad (${rec.device_id}).`
+  } catch (err) {
+    registeredOnline.value = false
+    statusError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    registering.value = false
   }
 }
 
@@ -31,7 +53,7 @@ async function handleConnect(): Promise<void> {
 
   try {
     const normalized = await validateRemoteId(remoteId.value)
-    statusMessage.value = `ID validado (${normalized}). El establecimiento de sesión P2P/Relay se habilitará en la Fase 3.`
+    statusMessage.value = `ID validado (${normalized}). Registra ambos equipos en el servidor para iniciar sesión P2P/Relay.`
   } catch (err) {
     statusError.value = err instanceof Error ? err.message : String(err)
   }
@@ -63,15 +85,32 @@ async function handleConnect(): Promise<void> {
             </div>
           </q-card-section>
           <q-separator />
-          <q-card-section class="row items-center q-gutter-sm text-caption">
-            <q-icon name="circle" size="10px" :color="store.runtimeAvailable ? 'positive' : 'warning'" />
-            <span>
-              {{
-                store.runtimeAvailable
-                  ? 'Núcleo local listo · Sin conexión al servidor de señalización (Fase 3)'
-                  : 'Esperando entorno de escritorio Tauri 2'
-              }}
-            </span>
+          <q-card-section class="row items-center justify-between q-gutter-sm text-caption">
+            <div class="row items-center q-gutter-xs">
+              <q-icon
+                name="circle"
+                size="10px"
+                :color="registeredOnline ? 'positive' : store.runtimeAvailable ? 'info' : 'warning'"
+              />
+              <span>
+                {{
+                  registeredOnline
+                    ? 'Registrado en Identity Server'
+                    : store.runtimeAvailable
+                      ? 'Núcleo local listo · Sin registrar'
+                      : 'Esperando entorno de escritorio Tauri 2'
+                }}
+              </span>
+            </div>
+            <q-btn
+              flat
+              dense
+              color="primary"
+              label="Registrar"
+              :loading="registering"
+              :disable="!store.runtimeAvailable"
+              @click="handleRegisterOnline"
+            />
           </q-card-section>
         </q-card>
       </div>

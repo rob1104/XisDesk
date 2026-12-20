@@ -20,4 +20,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 xisdesk-core = { path = "../../../crates/core" }
 xisdesk-device = { path = "../../../crates/device" }
+xisdesk-network = { path = "../../../crates/network" }
+xisdesk-security = { path = "../../../crates/security" }
 xisdesk-session = { path = "../../../crates/session" }
