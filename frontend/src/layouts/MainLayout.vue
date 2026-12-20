@@ -104,8 +104,28 @@ async function submitServerConnect(): Promise<void> {
 
         <q-space />
 
-        <!-- Estado / acceso al servidor -->
+        <!-- Estado del servidor (auto-conexión; editable solo en caso de error) -->
         <q-btn
+          v-if="store.serverConnecting"
+          flat
+          dense
+          no-caps
+          size="sm"
+          disable
+          class="q-mr-xs"
+        >
+          <q-spinner size="12px" color="primary" class="q-mr-xs" />
+          <span class="text-caption">Conectando…</span>
+        </q-btn>
+        <div
+          v-else-if="store.onlineConnected"
+          class="row items-center q-px-sm q-mr-xs text-caption"
+        >
+          <q-icon name="circle" size="9px" color="positive" class="q-mr-xs" />
+          <span>{{ store.serverHost }}</span>
+        </div>
+        <q-btn
+          v-else
           flat
           dense
           no-caps
@@ -114,20 +134,13 @@ async function submitServerConnect(): Promise<void> {
           @click="
             () => {
               serverInput = store.serverHost
-              serverError = null
+              serverError = store.serverError
               store.serverDialogOpen = true
             }
           "
         >
-          <q-icon
-            name="circle"
-            size="9px"
-            :color="store.onlineConnected ? 'positive' : 'warning'"
-            class="q-mr-xs"
-          />
-          <span class="text-caption">
-            {{ store.onlineConnected ? store.serverHost : 'Conectar servidor' }}
-          </span>
+          <q-icon name="circle" size="9px" color="negative" class="q-mr-xs" />
+          <span class="text-caption">Error de servidor · Editar</span>
         </q-btn>
 
         <!-- Botón de cuenta -->
@@ -301,8 +314,13 @@ async function submitServerConnect(): Promise<void> {
             placeholder="xis.myftp.biz"
             @keyup.enter="submitServerConnect"
           />
-          <q-banner v-if="serverError" dense rounded class="bg-negative text-white">
-            {{ serverError }}
+          <q-banner
+            v-if="serverError || store.serverError"
+            dense
+            rounded
+            class="bg-negative text-white"
+          >
+            {{ serverError || store.serverError }}
           </q-banner>
         </q-card-section>
         <q-card-actions align="right" class="q-px-md q-pb-md">

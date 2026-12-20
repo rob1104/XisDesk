@@ -44,6 +44,8 @@ export const useAppStore = defineStore('app', () => {
 
   const serverHost = ref<string>(localStorage.getItem(LS_SERVER_HOST) ?? 'xis.myftp.biz')
   const onlineConnected = ref(false)
+  const serverConnecting = ref(false)
+  const serverError = ref<string | null>(null)
 
   const accountToken = ref<string | null>(localStorage.getItem(LS_ACCOUNT_TOKEN))
   const accountUser = ref<AccountPublic | null>(
@@ -117,10 +119,21 @@ export const useAppStore = defineStore('app', () => {
     if (!host) {
       throw new Error('Introduce la IP o host del servidor.')
     }
-    localStorage.setItem(LS_SERVER_HOST, host)
-    await registerDeviceOnline(identityUrl.value)
-    await connectSignaling(signalingUrl.value)
-    onlineConnected.value = true
+    serverConnecting.value = true
+    serverError.value = null
+    try {
+      localStorage.setItem(LS_SERVER_HOST, host)
+      await registerDeviceOnline(identityUrl.value)
+      await connectSignaling(signalingUrl.value)
+      onlineConnected.value = true
+    } catch (err) {
+      onlineConnected.value = false
+      const msg = err instanceof Error ? err.message : String(err)
+      serverError.value = msg
+      throw new Error(msg)
+    } finally {
+      serverConnecting.value = false
+    }
   }
 
   async function login(email: string, password: string): Promise<void> {
@@ -210,10 +223,17 @@ export const useAppStore = defineStore('app', () => {
       applyBrandCssVariables(loadedBrand)
       setTheme(loadedBrand.default_theme)
       await refreshUnattendedStatus()
-      if (accountToken.value) {
-        await refreshSavedDevices().catch(() => {
-          logout()
-        })
+
+      // Conectar automáticamente al servidor al iniciar; solo abrir el diálogo si falla.
+      try {
+        await connectToServer()
+        if (accountToken.value) {
+          await refreshSavedDevices().catch(() => {
+            logout()
+          })
+        }
+      } catch {
+        serverDialogOpen.value = true
       }
     } catch (err) {
       initError.value = err instanceof Error ? err.message : String(err)
@@ -230,6 +250,8 @@ export const useAppStore = defineStore('app', () => {
     themeMode,
     serverHost,
     onlineConnected,
+    serverConnecting,
+    serverError,
     accountToken,
     accountUser,
     savedDevices,
