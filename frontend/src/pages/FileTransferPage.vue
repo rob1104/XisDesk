@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import type { UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
 import {
   fileToBase64,
@@ -20,22 +21,59 @@ const isDragging = ref(false)
 const sending = ref(false)
 const transfers = ref<FileTransferProgressEvent[]>([])
 
-let unlisten: UnlistenFn | null = null
+const unlisteners: UnlistenFn[] = []
 
 onMounted(async () => {
   if (!store.runtimeAvailable) return
-  unlisten = await listenFileTransferProgress((ev) => {
-    const idx = transfers.value.findIndex((t) => t.transfer_id === ev.transfer_id)
-    if (idx >= 0) {
-      transfers.value[idx] = ev
-    } else {
-      transfers.value.unshift(ev)
-    }
-  })
+  unlisteners.push(
+    await listenFileTransferProgress((ev) => {
+      const idx = transfers.value.findIndex((t) => t.transfer_id === ev.transfer_id)
+      if (idx >= 0) {
+        transfers.value[idx] = ev
+      } else {
+        transfers.value.unshift(ev)
+      }
+    }),
+  )
+  unlisteners.push(
+    await getCurrentWindow().onDragDropEvent(async (event) => {
+      if (event.payload.type === 'enter' || event.payload.type === 'over') {
+        isDragging.value = true
+      } else if (event.payload.type === 'leave') {
+        isDragging.value = false
+      } else if (event.payload.type === 'drop') {
+        isDragging.value = false
+        const paths = event.payload.paths
+        if (!paths || paths.length === 0) return
+        sending.value = true
+        try {
+          for (const p of paths) {
+            await sendFileOverSession(p)
+          }
+          $q.notify({
+            type: 'positive',
+            message:
+              paths.length === 1
+                ? 'Archivo enviado y verificado con SHA-256.'
+                : `${paths.length} archivos enviados y verificados con SHA-256.`,
+          })
+        } catch (err) {
+          $q.notify({
+            type: 'negative',
+            message: err instanceof Error ? err.message : String(err),
+          })
+        } finally {
+          sending.value = false
+        }
+      }
+    }),
+  )
 })
 
 onBeforeUnmount(() => {
-  if (unlisten) unlisten()
+  for (const unlisten of unlisteners) {
+    unlisten()
+  }
 })
 
 async function sendFiles(files: FileList | File[]): Promise<void> {

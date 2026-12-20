@@ -17,6 +17,7 @@ import {
   sendChatMessage,
   sendClipboardText,
   sendFileBytesOverSession,
+  sendFileOverSession,
   sendInputEvent,
   setClipboardSyncEnabled,
   setStreamQuality,
@@ -25,6 +26,7 @@ import {
   type MouseButton,
   type SpecialCombo,
 } from '../services/ipc'
+import { playChatChime } from '../utils/notifySound'
 
 const ALL_MONITORS_ID = 999
 
@@ -43,7 +45,7 @@ const monitors = ref<MonitorInfo[]>([])
 const selectedMonitorId = ref(0)
 
 // Calidad de conexión
-const qualityPreset = ref<'low' | 'balanced' | 'high' | 'native'>('high')
+const qualityPreset = ref<'low' | 'balanced' | 'high' | 'native'>('native')
 const targetFps = ref(30)
 
 // Portapapeles bidireccional automático
@@ -189,11 +191,79 @@ function onBrowserFullscreenChange(): void {
   }
 }
 
+async function handlePasteEvent(e: ClipboardEvent): Promise<void> {
+  const files = e.clipboardData?.files
+  if (files && files.length > 0) {
+    e.preventDefault()
+    sendingDropped.value = true
+    try {
+      const list = Array.from(files)
+      for (const file of list) {
+        const b64 = await fileToBase64(file)
+        await sendFileBytesOverSession(file.name, b64)
+      }
+      $q.notify({
+        type: 'positive',
+        message:
+          list.length === 1
+            ? `Archivo "${list[0]?.name}" pegado y enviado a Descargas/XisDesk.`
+            : `${list.length} archivos pegados y enviados a Descargas/XisDesk.`,
+      })
+    } catch (err) {
+      $q.notify({ type: 'negative', message: err instanceof Error ? err.message : String(err) })
+    } finally {
+      sendingDropped.value = false
+    }
+    return
+  }
+
+  const text = e.clipboardData?.getData('text/plain')
+  if (text && clipboardEnabled.value) {
+    void sendClipboardText(text).catch(() => {})
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('paste', handlePasteEvent)
   document.addEventListener('fullscreenchange', onBrowserFullscreenChange)
 
   if (!store.runtimeAvailable) return
+
+  // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent.
+  unlisteners.push(
+    await getCurrentWindow().onDragDropEvent(async (event) => {
+      if (event.payload.type === 'enter' || event.payload.type === 'over') {
+        isDraggingFile.value = true
+      } else if (event.payload.type === 'leave') {
+        isDraggingFile.value = false
+      } else if (event.payload.type === 'drop') {
+        isDraggingFile.value = false
+        const paths = event.payload.paths
+        if (!paths || paths.length === 0) return
+        sendingDropped.value = true
+        try {
+          for (const p of paths) {
+            await sendFileOverSession(p)
+          }
+          $q.notify({
+            type: 'positive',
+            message:
+              paths.length === 1
+                ? 'Archivo enviado a Descargas/XisDesk.'
+                : `${paths.length} archivos enviados a Descargas/XisDesk.`,
+          })
+        } catch (err) {
+          $q.notify({
+            type: 'negative',
+            message: err instanceof Error ? err.message : String(err),
+          })
+        } finally {
+          sendingDropped.value = false
+        }
+      }
+    }),
+  )
 
   unlisteners.push(
     await listenRemoteFrame((payload) => {
@@ -217,7 +287,6 @@ onMounted(async () => {
   unlisteners.push(
     await listenRemoteClipboard((payload) => {
       if (!clipboardEnabled.value) return
-      // El backend Rust ya escribió el portapapeles nativo vía arboard; notificar de forma discreta.
       void navigator.clipboard.writeText(payload.text).catch(() => {})
     }),
   )
@@ -226,10 +295,14 @@ onMounted(async () => {
       chatMessages.value.push(msg)
       if (!chatOpen.value) {
         unreadChat.value += 1
+        playChatChime()
         $q.notify({
           type: 'info',
+          position: 'top-right',
+          timeout: 6000,
+          icon: 'chat',
           message: `${msg.sender_name}: ${msg.text}`,
-          actions: [{ label: 'Abrir', color: 'white', handler: () => toggleChat() }],
+          actions: [{ label: 'Abrir chat', color: 'white', handler: () => toggleChat() }],
         })
       } else {
         scrollChatToBottom()
@@ -237,12 +310,12 @@ onMounted(async () => {
     }),
   )
 
-  // Solicitar lista de monitores AHORA que los listeners de Vue ya están registrados.
   void requestRemoteMonitors().catch(() => {})
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('paste', handlePasteEvent)
   document.removeEventListener('fullscreenchange', onBrowserFullscreenChange)
   for (const unlisten of unlisteners) {
     unlisten()
@@ -590,7 +663,8 @@ function isMyMessage(msg: ChatMessage): boolean {
         dense
         round
         size="sm"
-        :color="chatOpen ? 'primary' : 'grey-3'"
+        :class="{ 'chat-blink': unreadChat > 0 && !chatOpen }"
+        :color="unreadChat > 0 ? 'warning' : chatOpen ? 'primary' : 'grey-3'"
         icon="chat"
         aria-label="Chat"
         @click="toggleChat"
@@ -965,5 +1039,21 @@ function isMyMessage(msg: ChatMessage): boolean {
   color: #f3f4f6;
   font-size: 13px;
   padding: 4px 6px;
+}
+
+.chat-blink {
+  animation: xis-chat-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes xis-chat-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
+  }
+  50% {
+    transform: scale(1.18);
+    box-shadow: 0 0 0 7px rgba(239, 68, 68, 0);
+  }
 }
 </style>

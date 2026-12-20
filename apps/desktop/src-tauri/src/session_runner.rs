@@ -32,8 +32,8 @@ use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
 use xisdesk_protocol::{ChatMessage, PeerRole};
 use xisdesk_security::sha256_hex;
 
-const DEFAULT_MAX_JPEG_WIDTH: u32 = 1600;
-const DEFAULT_JPEG_QUALITY: u8 = 74;
+const DEFAULT_MAX_JPEG_WIDTH: u32 = 0; // 0 = resolución nativa completa
+const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_FPS: u8 = 30;
 const UDP_FILE_CHUNK_SIZE: usize = 32_000;
 
@@ -115,7 +115,11 @@ fn encode_tagged_json<T: Serialize>(tag: u8, value: &T) -> Result<Vec<u8>, Strin
     Ok(packet)
 }
 
-fn save_received_file(app: &AppHandle, relative_path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+fn save_received_file(
+    app: &AppHandle,
+    relative_path: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
     let safe_rel = sanitize_relative_path(relative_path).map_err(|e| e.to_string())?;
     let base_dir = app
         .path()
@@ -261,51 +265,68 @@ fn spawn_clipboard_watcher(
     clipboard_enabled: Arc<AtomicBool>,
     last_hash: Arc<Mutex<String>>,
 ) {
-    tokio::spawn(async move {
-        // Leer hash inicial para no reenviar contenido previo al iniciar la sesión.
-        if let Ok(Some(initial)) = tokio::task::spawn_blocking(|| {
-            arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok())
-        })
-        .await
-        {
-            if let Ok(mut g) = last_hash.lock() {
-                *g = sha256_hex(initial.as_bytes());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    // Hilo bloqueante dedicado que mantiene vivo el handle nativo de `arboard::Clipboard`.
+    let stop_thread = stop_flag.clone();
+    let enabled_thread = clipboard_enabled.clone();
+    let hash_thread = last_hash.clone();
+    std::thread::spawn(move || {
+        let mut cb_opt = arboard::Clipboard::new().ok();
+        if let Some(ref mut cb) = cb_opt {
+            if let Ok(initial) = cb.get_text() {
+                if let Ok(mut g) = hash_thread.lock() {
+                    *g = sha256_hex(initial.as_bytes());
+                }
             }
         }
 
-        while !stop_flag.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            if !clipboard_enabled.load(Ordering::SeqCst) {
+        while !stop_thread.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+            if !enabled_thread.load(Ordering::SeqCst) {
                 continue;
             }
-            let text_opt = tokio::task::spawn_blocking(|| {
-                arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok())
-            })
-            .await
-            .ok()
-            .flatten();
-
-            let Some(text) = text_opt else {
+            if cb_opt.is_none() {
+                cb_opt = arboard::Clipboard::new().ok();
+                continue;
+            }
+            let Some(ref mut cb) = cb_opt else {
                 continue;
             };
-            if text.is_empty() || text.len() > 24_000 {
-                continue;
-            }
-            let h = sha256_hex(text.as_bytes());
-            let changed = {
-                if let Ok(mut g) = last_hash.lock() {
-                    if *g != h {
-                        *g = h;
-                        true
+            match cb.get_text() {
+                Ok(text) => {
+                    if text.is_empty() || text.len() > 50_000 {
+                        continue;
+                    }
+                    let h = sha256_hex(text.as_bytes());
+                    let changed = if let Ok(mut g) = hash_thread.lock() {
+                        if *g != h {
+                            *g = h;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
+                    };
+                    if changed && tx.send(text).is_err() {
+                        break;
                     }
-                } else {
-                    false
                 }
-            };
-            if changed {
-                let _ = send_clipboard_via_relay(&relay, text).await;
+                Err(_) => {
+                    // En Windows el portapapeles puede estar ocupado brevemente por otra app.
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(err) = send_clipboard_via_relay(&relay, text).await {
+                tracing::warn!(error = %err, "error enviando portapapeles por relay");
             }
         }
     });
@@ -455,10 +476,7 @@ fn spawn_host_loops(
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
-            let current = settings_tx
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
             let prev_hash = last_hash;
             let force_keyframe = last_sent.elapsed() >= Duration::from_millis(900);
 

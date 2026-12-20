@@ -143,7 +143,9 @@ fn set_unattended_password(
     allow_interactive: bool,
 ) -> Result<UnattendedSecurityStatus, String> {
     if password.len() < 6 {
-        return Err("la contraseña de acceso desatendido debe tener al menos 6 caracteres".to_string());
+        return Err(
+            "la contraseña de acceso desatendido debe tener al menos 6 caracteres".to_string(),
+        );
     }
     let hash = hash_password(&password).map_err(|e| e.to_string())?;
     let mut guard = state
@@ -386,7 +388,8 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
                 )
             };
 
-            if let (Some(stored_hash), Some(incoming_pwd)) = (hash_opt.as_ref(), password.as_deref())
+            if let (Some(stored_hash), Some(incoming_pwd)) =
+                (hash_opt.as_ref(), password.as_deref())
             {
                 if verify_password(incoming_pwd, stored_hash) {
                     if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
@@ -395,6 +398,7 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
                             host_device_id,
                             host_candidates: vec![],
                         });
+                        let _ = app.emit("signaling-incoming-cleared", session_id.to_string());
                         tracing::info!(
                             session_id = %session_id,
                             from = %controller_device_id,
@@ -553,7 +557,8 @@ async fn accept_incoming_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    let parsed_id = Uuid::parse_str(&session_id).map_err(|e| format!("session_id inválido: {e}"))?;
+    let parsed_id =
+        Uuid::parse_str(&session_id).map_err(|e| format!("session_id inválido: {e}"))?;
     let host_device_id = {
         let guard = state
             .identity
@@ -581,7 +586,8 @@ async fn reject_incoming_session(
     session_id: String,
     reason: Option<String>,
 ) -> Result<(), String> {
-    let parsed_id = Uuid::parse_str(&session_id).map_err(|e| format!("session_id inválido: {e}"))?;
+    let parsed_id =
+        Uuid::parse_str(&session_id).map_err(|e| format!("session_id inválido: {e}"))?;
     let tx_guard = state.signaling_tx.lock().await;
     let Some(tx) = tx_guard.as_ref() else {
         return Err("señalización no conectada".to_string());
@@ -607,10 +613,7 @@ async fn send_input_event(state: State<'_, AppState>, event: InputEvent) -> Resu
 }
 
 #[tauri::command]
-async fn select_remote_monitor(
-    state: State<'_, AppState>,
-    monitor_id: u32,
-) -> Result<(), String> {
+async fn select_remote_monitor(state: State<'_, AppState>, monitor_id: u32) -> Result<(), String> {
     let relay = {
         let guard = state.active_session.lock().await;
         match guard.as_ref() {
@@ -701,7 +704,10 @@ async fn set_clipboard_sync_enabled(
 }
 
 #[tauri::command]
-async fn send_chat_message(state: State<'_, AppState>, text: String) -> Result<ChatMessage, String> {
+async fn send_chat_message(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<ChatMessage, String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return Err("el mensaje no puede estar vacío".to_string());

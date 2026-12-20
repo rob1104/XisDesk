@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRouter } from 'vue-router'
-import type { UnlistenFn } from '@tauri-apps/api/event'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useAppStore } from '../stores/appStore'
 import {
   acceptIncomingSession,
+  disconnectSession,
   listenIncomingSession,
   listenRemoteChat,
   listenSessionAuthRequired,
@@ -18,6 +19,7 @@ import {
   type IncomingSessionEvent,
   type SavedDeviceRecord,
 } from '../services/ipc'
+import { playChatChime } from '../utils/notifySound'
 
 const $q = useQuasar()
 const router = useRouter()
@@ -88,13 +90,19 @@ onMounted(async () => {
     }),
   )
   unlisteners.push(
+    await listen<string>('signaling-incoming-cleared', () => {
+      incoming.value = null
+    }),
+  )
+  unlisteners.push(
     await listenSessionStatus((ev) => {
       if (ev.state === 'active' && ev.role === 'controller') {
         passwordDialogOpen.value = false
         void router.push('/remote')
       } else if (ev.state === 'active' && ev.role === 'host') {
+        incoming.value = null
         hostSessionActive.value = true
-        statusMessage.value = 'Sesión activa: compartiendo tu pantalla.'
+        statusMessage.value = null
       } else if (ev.state === 'closed') {
         hostSessionActive.value = false
         hostChatOpen.value = false
@@ -111,8 +119,12 @@ onMounted(async () => {
       hostChatMessages.value.push(msg)
       if (!hostChatOpen.value) {
         hostChatUnread.value += 1
+        playChatChime()
         $q.notify({
           type: 'info',
+          position: 'top-right',
+          timeout: 6000,
+          icon: 'chat',
           message: `${msg.sender_name}: ${msg.text}`,
           actions: [
             {
@@ -393,6 +405,17 @@ async function handleSendHostChat(): Promise<void> {
     $q.notify({ type: 'warning', message: err instanceof Error ? err.message : String(err) })
   }
 }
+
+async function handleHostDisconnect(): Promise<void> {
+  try {
+    await disconnectSession()
+  } finally {
+    hostSessionActive.value = false
+    hostChatOpen.value = false
+    hostChatMessages.value = []
+    incoming.value = null
+  }
+}
 </script>
 
 <template>
@@ -494,8 +517,24 @@ async function handleSendHostChat(): Promise<void> {
       />
     </div>
 
+    <!-- Banner de sesión remota activa (reemplaza Aceptar/Rechazar cuando ya se conectaron) -->
+    <q-banner v-if="hostSessionActive" class="bg-positive text-white">
+      <template #avatar><q-icon name="screen_share" /></template>
+      <strong>Sesión remota activa:</strong> un usuario está viendo y controlando tu escritorio.
+      <template #action>
+        <q-btn
+          unelevated
+          color="negative"
+          icon="call_end"
+          label="Finalizar conexión"
+          no-caps
+          @click="handleHostDisconnect"
+        />
+      </template>
+    </q-banner>
+
     <!-- Banner de conexión entrante -->
-    <q-banner v-if="incoming" class="bg-primary text-white">
+    <q-banner v-else-if="incoming" class="bg-primary text-white">
       <template #avatar><q-icon name="screen_share" /></template>
       El equipo <strong>{{ formatId(incoming.controller_device_id) }}</strong> solicita ver y
       controlar tu escritorio.
@@ -960,7 +999,8 @@ async function handleSendHostChat(): Promise<void> {
       <q-btn
         v-if="!hostChatOpen"
         fab-mini
-        color="primary"
+        :class="{ 'chat-blink': hostChatUnread > 0 }"
+        :color="hostChatUnread > 0 ? 'warning' : 'primary'"
         icon="chat"
         class="fixed-bottom-right q-ma-md"
         style="z-index: 1500"
@@ -1160,5 +1200,19 @@ async function handleSendHostChat(): Promise<void> {
   background: #141923;
   border: 1px solid rgba(255, 255, 255, 0.14);
   z-index: 1500;
+}
+.chat-blink {
+  animation: xis-chat-pulse 0.9s ease-in-out infinite;
+}
+@keyframes xis-chat-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
+  }
+  50% {
+    transform: scale(1.18);
+    box-shadow: 0 0 0 7px rgba(239, 68, 68, 0);
+  }
 }
 </style>
