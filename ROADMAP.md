@@ -1,0 +1,77 @@
+# ROADMAP.md — Hoja de Ruta por Fases
+
+## Definición del Primer MVP Funcional
+
+El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión real de soporte técnico de extremo a extremo sobre infraestructura privada:
+
+1. Dos clientes registrados con `device_id` único y persistente (sin seriales sensibles de hardware).
+2. Servidor `identity` + `signaling` + `relay` ciego desplegados vía Docker Compose en Linux.
+3. Establecimiento de sesión cifrada E2E (QUIC + TLS 1.3) con intento directo P2P y fallback automático al Relay.
+4. Aceptación interactiva de sesión entrante en el host remoto.
+5. Visualización de pantalla en tiempo real (1 monitor) y control remoto básico de teclado y mouse.
+6. Cierre limpio, reconexión básica y registro de auditoría mínimo de inicio/fin de sesión.
+
+---
+
+## Fases de Desarrollo
+
+### FASE 1 — Arquitectura y planificación *(Completada)*
+- [x] Auditoría del entorno y herramientas disponibles.
+- [x] Arquitectura definitiva y justificación tecnológica (`ARCHITECTURE.md`).
+- [x] Especificación del protocolo versionado (`docs/PROTOCOL.md`).
+- [x] Modelo de seguridad y política de acceso desatendido (`SECURITY.md`).
+- [x] Documentación base (`PROJECT_CONTEXT.md`, `ROADMAP.md`, `DEVELOPMENT.md`, `CHANGELOG.md`).
+
+### FASE 2 — Base del proyecto
+- [ ] Inicializar repositorio Git y workspace Cargo (`Cargo.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`).
+- [ ] Crear crates base: `core`, `protocol`, `security`, `network`, `device`, `session` con manejo de errores tipado (`thiserror`).
+- [ ] Configurar `frontend/` (Vue 3 + TypeScript + Quasar 2 + Pinia) y `apps/desktop/` (Tauri 2).
+- [ ] Sistema centralizado de branding (`brand` / tokens CSS / tema claro y oscuro).
+- [ ] Pantallas base navegables (Inicio, Conexión remota, Mis dispositivos, Contactos, Sesiones recientes, Transferencia de archivos, Configuración, Seguridad, Sistema) conectadas al estado real del host Rust (sin simulaciones).
+
+### FASE 3 — Comunicación
+- [ ] Implementar codec binario versionado y máquina de estados en `crates/protocol`.
+- [ ] Implementar primitivas de identidad, tokens y TLS 1.3 en `crates/security`.
+- [ ] Desarrollar `servers/identity` (registro de dispositivos, auth, tokens) con PostgreSQL (`sqlx`).
+- [ ] Desarrollar `servers/signaling` (WebSocket presencia, intercambio de candidatos, emisión de `relay_ticket`, Redis opcional).
+- [ ] Desarrollar `servers/relay` (Relay ciego QUIC/UDP con cuotas y anti-replay).
+- [ ] Implementar `crates/network` (QUIC, STUN, hole punching y fallback a Relay).
+- [ ] Pruebas de integración P2P y Relay en Docker Compose.
+
+### FASE 4 — Escritorio remoto
+- [ ] Definir traits `CaptureBackend` e `InputBackend`.
+- [ ] Implementar captura DXGI Desktop Duplication (y fallback Windows Graphics Capture) en `crates/platform-windows`.
+- [ ] Codificación/decodificación H.264 (Media Foundation HW + OpenH264 SW).
+- [ ] Transmisión de video adaptativa (resolución, FPS, bitrate configurable).
+- [ ] Visualización en el cliente con escalado y pantalla completa.
+- [ ] Control de mouse y teclado (`SendInput`) y envío de combinaciones especiales.
+
+### FASE 5 — Funcionalidades complementarias
+- [ ] Transferencia bidireccional de archivos (explorador dual, carpetas, progreso, cancelación, reanudación, verificación BLAKE3/SHA-256).
+- [ ] Portapapeles bidireccional (texto e imágenes, habilitable por sesión).
+- [ ] Chat de sesión y notificaciones en tiempo real.
+- [ ] Gestión de múltiples monitores y cambio de resolución permitido.
+- [ ] Reconexión automática ante interrupciones de red.
+
+### FASE 6 — Administración empresarial
+- [ ] `servers/api` y consola web (`apps/admin`).
+- [ ] RBAC completo: Superadministrador, Administrador, Técnico, Usuario autorizado.
+- [ ] Libreta de dispositivos (grupos, departamentos, etiquetas, búsqueda, filtros, estado online/offline).
+- [ ] Auditoría completa de sesiones y operaciones administrativas.
+- [ ] Acceso desatendido con políticas, credenciales protegidas y MFA para administradores.
+- [ ] Herramientas de administración remota autorizadas (reinicio, cierre/bloqueo de sesión, CPU/RAM, procesos).
+- [ ] Revocación de dispositivos y cierre forzado de sesiones.
+
+### FASE 7 — Infraestructura de producción
+- [ ] Dockerfiles multi-stage optimizados y `docker-compose.prod.yml`.
+- [ ] Terminación TLS 1.3 (proxy inverso tipo Caddy/Nginx/Traefik) y rotación de certificados.
+- [ ] Fallback de Relay sobre TCP/TLS 443 para redes corporativas restrictivas.
+- [ ] Monitoreo y alertas (Prometheus, Grafana, logs estructurados).
+- [ ] Estrategia de backups de PostgreSQL y pruebas de recuperación.
+
+### FASE 8 — Distribución Windows
+- [ ] Instalador Windows 10/11 x64 (NSIS/WiX) con desinstalación limpia.
+- [ ] Servicio de Windows de privilegios mínimos e inicio automático configurable.
+- [ ] Firma digital de binarios e instaladores.
+- [ ] Sistema de actualización automática con verificación criptográfica y versionado semántico.
+- [ ] Pruebas finales de seguridad, rendimiento y aceptación.
