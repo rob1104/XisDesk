@@ -73,7 +73,10 @@ pub async fn check_for_update_impl(
 
     let (download_url, expected_sha256) = if is_portable {
         (
-            manifest.portable_url.clone().or(manifest.installer_url.clone()),
+            manifest
+                .portable_url
+                .clone()
+                .or(manifest.installer_url.clone()),
             manifest
                 .sha256_portable
                 .clone()
@@ -81,7 +84,10 @@ pub async fn check_for_update_impl(
         )
     } else {
         (
-            manifest.installer_url.clone().or(manifest.portable_url.clone()),
+            manifest
+                .installer_url
+                .clone()
+                .or(manifest.portable_url.clone()),
             manifest
                 .sha256_installer
                 .clone()
@@ -89,8 +95,7 @@ pub async fn check_for_update_impl(
         )
     };
 
-    let available =
-        semver_is_newer(&manifest.version, current_version) && download_url.is_some();
+    let available = semver_is_newer(&manifest.version, current_version) && download_url.is_some();
 
     Ok(UpdateCheckResult {
         available,
@@ -134,30 +139,50 @@ pub async fn install_update_impl(
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use tauri::Manager;
 
-        let temp_dir = std::env::temp_dir();
+        // Usar carpeta dedicada en %LOCALAPPDATA% en lugar de %TEMP% reduce falsos positivos.
+        let updates_dir = app
+            .path()
+            .app_local_data_dir()
+            .map(|p| p.join("updates"))
+            .or_else(|_| {
+                std::env::var("LOCALAPPDATA").map(|base| {
+                    std::path::PathBuf::from(base)
+                        .join("XisDesk")
+                        .join("updates")
+                })
+            })
+            .unwrap_or_else(|_| std::env::temp_dir().join("XisDesk-updates"));
+        std::fs::create_dir_all(&updates_dir)
+            .map_err(|e| format!("no se pudo crear carpeta de actualizaciones: {e}"))?;
+
         if is_portable {
-            let current_exe =
-                std::env::current_exe().map_err(|e| format!("no se pudo ubicar exe actual: {e}"))?;
-            let new_exe = temp_dir.join(format!("xisdesk-portable-{safe_ver}.exe"));
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("no se pudo ubicar exe actual: {e}"))?;
+            let new_exe = updates_dir.join(format!("XisDesk-{safe_ver}.exe"));
             std::fs::write(&new_exe, &bytes)
                 .map_err(|e| format!("no se pudo guardar actualización portable: {e}"))?;
 
-            let script = format!(
-                "timeout /t 2 /nobreak >nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
-                new_exe.display(),
-                current_exe.display(),
-                current_exe.display()
+            // Reemplazo estándar esperando al PID actual (sin cmd.exe oculto con CREATE_NO_WINDOW).
+            let pid = std::process::id();
+            let esc = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+            let ps_script = format!(
+                "Write-Host 'Actualizando XisDesk a v{safe_ver}...'; \
+                 Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+                 Start-Sleep -Milliseconds 400; \
+                 Move-Item -LiteralPath '{}' -Destination '{}' -Force; \
+                 Start-Process -FilePath '{}'",
+                esc(&new_exe),
+                esc(&current_exe),
+                esc(&current_exe)
             );
-            std::process::Command::new("cmd")
-                .args(["/C", &script])
-                .creation_flags(CREATE_NO_WINDOW)
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_script])
                 .spawn()
-                .map_err(|e| format!("no se pudo iniciar reemplazo portable: {e}"))?;
+                .map_err(|e| format!("no se pudo iniciar el actualizador: {e}"))?;
         } else {
-            let setup_exe = temp_dir.join(format!("XisDesk-Setup-{safe_ver}.exe"));
+            let setup_exe = updates_dir.join(format!("XisDesk-Setup-{safe_ver}.exe"));
             std::fs::write(&setup_exe, &bytes)
                 .map_err(|e| format!("no se pudo guardar instalador: {e}"))?;
 
