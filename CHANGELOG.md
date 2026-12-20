@@ -4,6 +4,14 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.5.0-phase5] — 2026-12-19
+
+### Added
+- Crate `xisdesk-file-transfer`: mensajes en chunks (`Offer`, `ResumeRequest`, `Chunk`, `Cancel`, `Complete`), sanitización contra path traversal, `TransferReceiver` con validación SHA-256 y cálculo de progreso.
+- Crate `xisdesk-clipboard`: `ClipboardContent` (texto/PNG), trait `ClipboardBackend`, `ClipboardSyncGuard` (opt-in por sesión, límite de tamaño y deduplicación SHA-256) y framing para `ChannelId::Clipboard`.
+- Tipos `ChatMessage` y `SessionNotification` en `xisdesk-protocol`.
+- `ReconnectPolicy` con backoff exponencial acotado en `xisdesk-session`.
+
 ## [0.4.0-phase4] — 2026-12-19
 
 ### Added

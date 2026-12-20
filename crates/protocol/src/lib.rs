@@ -4,7 +4,9 @@
 
 pub mod messages;
 
-pub use messages::{CandidateInfo, ControlMessage, PeerRole, SignalingMessage};
+pub use messages::{
+    CandidateInfo, ChatMessage, ControlMessage, PeerRole, SessionNotification, SignalingMessage,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -46,12 +46,12 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Vista `RemoteSessionPage.vue` con barra de controles (monitor, calidad, FPS, escala, atajos, pantalla completa).
 - [ ] Bindings nativos DXGI Desktop Duplication, Media Foundation H.264/OpenH264 y `SendInput` (requiere compilación y pruebas en Windows 10/11).
 
-### FASE 5 — Funcionalidades complementarias
-- [ ] Transferencia bidireccional de archivos (explorador dual, carpetas, progreso, cancelación, reanudación, verificación BLAKE3/SHA-256).
-- [ ] Portapapeles bidireccional (texto e imágenes, habilitable por sesión).
-- [ ] Chat de sesión y notificaciones en tiempo real.
-- [ ] Gestión de múltiples monitores y cambio de resolución permitido.
-- [ ] Reconexión automática ante interrupciones de red.
+### FASE 5 — Funcionalidades complementarias *(Base completada)*
+- [x] Transferencia bidireccional de archivos en chunks (`xisdesk-file-transfer`): progreso, reanudación, cancelación, sanitización contra path traversal y verificación SHA-256.
+- [x] Portapapeles bidireccional (`xisdesk-clipboard`): texto e imagen PNG, toggle por sesión y deduplicación SHA-256.
+- [x] Mensajes de chat de sesión y notificaciones tipadas (`ChatMessage`, `SessionNotification`).
+- [x] Política de reconexión automática con backoff exponencial acotado (`ReconnectPolicy`).
+- [ ] Integración de UI de explorador dual y panel de chat sobre sesiones activas (requiere transporte QUIC/P2P activo).
 
 ### FASE 6 — Administración empresarial
 - [ ] `servers/api` y consola web (`apps/admin`).

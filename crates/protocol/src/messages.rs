@@ -113,6 +113,42 @@ pub enum ControlMessage {
     },
 }
 
+/// Mensaje de chat de sesión enviado por `ChannelId::Chat` (0x06).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: Uuid,
+    pub sender_device_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp_unix: i64,
+}
+
+/// Notificaciones de sesión mostradas al usuario local/remoto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionNotification {
+    IncomingConnection {
+        from_device_id: String,
+        from_name: String,
+    },
+    SessionStarted {
+        session_id: Uuid,
+        peer_device_id: String,
+    },
+    SessionEnded {
+        session_id: Uuid,
+        reason: String,
+    },
+    ReconnectAttempt {
+        attempt: u32,
+        max_attempts: u32,
+    },
+    FileTransferCompleted {
+        relative_path: String,
+        verified: bool,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

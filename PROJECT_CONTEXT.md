@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 4 — Escritorio remoto (base multiplataforma completada; pendiente integración DXGI/Media Foundation nativa en Windows 10/11).
+> **Estado del proyecto:** FASE 5 — Funcionalidades complementarias (base completada).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -63,14 +63,13 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [x] **Fase 2:** Base del proyecto (Cargo Workspace, 6 crates base, Tauri 2 host, Vue 3 + TypeScript + Quasar 2, branding centralizado XisDesk).
 - [x] **Fase 3:** Comunicación (mensajes tipados, tickets firmados Ed25519, anti-replay, `servers/identity`, `servers/signaling` WebSocket, `servers/relay` ciego UDP y Docker Compose dev).
 - [x] **Fase 4:** Escritorio remoto (traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder`, `InputBackend`, controlador adaptativo, `platform-windows` aislado y vista `RemoteSessionPage.vue`; bindings nativos DXGI/WGC/`SendInput` pendientes de compilación en Windows 10/11 con Windows SDK).
-- [ ] **Fase 5:** Funcionalidades complementarias (archivos, portapapeles, chat, multimonitor, reconexión).
+- [x] **Fase 5:** Funcionalidades complementarias (`file-transfer` con SHA-256 y sanitización de rutas, `clipboard` con opt-in y deduplicación, chat/notificaciones y `ReconnectPolicy` exponencial).
 - [ ] **Fase 6:** Administración empresarial (RBAC, grupos, auditoría, acceso desatendido, MFA).
 - [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 5)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 6)
 
-1. Implementar `crates/file-transfer` (chunks, reanudación, validación SHA-256, carpetas).
-2. Implementar `crates/clipboard` (sincronización texto/imagen habilitable por sesión).
-3. Implementar canal de chat y notificaciones de sesión en `crates/protocol` + frontend.
-4. Conectar `FileTransferPage.vue` a los comandos reales de transferencia.
+1. Crear `servers/api` (Axum) con RBAC (`SuperAdmin`, `Admin`, `Technician`, `AuthorizedUser`), grupos/departamentos, dispositivos, políticas de acceso desatendido y log de auditoría.
+2. Agregar migración SQL de usuarios, roles, grupos, políticas y auditoría.
+3. Añadir soporte de revocación de dispositivos y cierre forzado de sesiones.

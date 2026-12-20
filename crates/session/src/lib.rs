@@ -91,6 +91,38 @@ pub fn is_valid_transition(from: SessionState, to: SessionState) -> bool {
     )
 }
 
+/// Política de reconexión automática con backoff exponencial acotado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconnectPolicy {
+    pub max_attempts: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 5,
+            base_delay_ms: 1_000,
+            max_delay_ms: 30_000,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Devuelve el retraso en ms para el intento `attempt` (1-indexed),
+    /// o `None` si se agotó `max_attempts`.
+    pub fn next_delay_ms(&self, attempt: u32) -> Option<u64> {
+        if attempt == 0 || attempt > self.max_attempts {
+            return None;
+        }
+        let exp = attempt.saturating_sub(1).min(16);
+        let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+        let delay = self.base_delay_ms.saturating_mul(factor);
+        Some(delay.min(self.max_delay_ms))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +152,20 @@ mod tests {
     fn rejects_skipping_authorization() {
         let mut session = SessionInfo::new("482910374".to_string());
         assert!(session.transition_to(SessionState::Active).is_err());
+    }
+
+    #[test]
+    fn reconnect_policy_backoff_is_bounded() {
+        let policy = ReconnectPolicy {
+            max_attempts: 4,
+            base_delay_ms: 500,
+            max_delay_ms: 1_500,
+        };
+        assert_eq!(policy.next_delay_ms(0), None);
+        assert_eq!(policy.next_delay_ms(1), Some(500));
+        assert_eq!(policy.next_delay_ms(2), Some(1_000));
+        assert_eq!(policy.next_delay_ms(3), Some(1_500));
+        assert_eq!(policy.next_delay_ms(4), Some(1_500));
+        assert_eq!(policy.next_delay_ms(5), None);
     }
 }
