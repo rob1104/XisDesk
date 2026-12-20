@@ -1,0 +1,74 @@
+# XisDesk — Stack para Servidor LAN / Red Privada (sin Caddy/ACME)
+# Pensado para despliegue directo por IP local (ej. 192.168.1.201) en Ubuntu.
+# Uso recomendado: ejecutar infrastructure/scripts/deploy-ubuntu.sh
+
+services:
+  identity:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-identity
+    container_name: xisdesk-identity
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      XISDESK_IDENTITY_BIND: 0.0.0.0:8443
+      XISDESK_IDENTITY_DATA_FILE: /data/xisdesk_accounts.json
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - identity_data:/data
+
+  signaling:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-signaling
+    container_name: xisdesk-signaling
+    restart: unless-stopped
+    ports:
+      - "8444:8444"
+    environment:
+      XISDESK_SIGNALING_BIND: 0.0.0.0:8444
+      XISDESK_SIGNALING_KEYPAIR_FILE: /data/signaling_keypair.hex
+      XISDESK_RELAY_ADDR: ${XISDESK_SERVER_IP:?definir XISDESK_SERVER_IP en .env.lan}:4433
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - signaling_data:/data
+
+  relay:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-relay
+    container_name: xisdesk-relay
+    restart: unless-stopped
+    ports:
+      - "4433:4433/udp"
+    environment:
+      XISDESK_RELAY_BIND: 0.0.0.0:4433
+      XISDESK_SIGNALING_PUBKEY_HEX: ${XISDESK_SIGNALING_PUBKEY_HEX:-0000000000000000000000000000000000000000000000000000000000000000}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      - signaling
+
+  api:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.server
+      args:
+        BIN: xisdesk-api
+    container_name: xisdesk-api
+    restart: unless-stopped
+    ports:
+      - "8445:8445"
+    environment:
+      XISDESK_API_BIND: 0.0.0.0:8445
+      RUST_LOG: ${RUST_LOG:-info}
+
+volumes:
+  identity_data:
+  signaling_data:

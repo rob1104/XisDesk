@@ -16,6 +16,7 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 - Cuentas de usuario y dispositivos guardados con nombre personalizado y grupos en `servers/identity/src/accounts.rs` (`POST /v1/accounts/register`, `POST /v1/accounts/login`, `GET/PUT/DELETE /v1/accounts/me/devices`), persistidos en `xisdesk_accounts.json`.
 - Contraseña de acceso desatendido (**Argon2id**) en `SecurityPage.vue` y verificación automática en el host Tauri 2 (`IncomingSession`).
 - Sesión en vivo ampliada (`session_runner.rs`, `RemoteSessionPage.vue`, `FileTransferPage.vue`): selector de **múltiples monitores**, **calidad de conexión/FPS** en caliente, **relación de aspecto** (`Ajustar`, `1:1`, `Estirar`, `16:9`), **portapapeles de texto bidireccional** con toggle por sesión, y **transferencia de archivos** en chunks con progreso y verificación **SHA-256** (`Descargas/XisDesk`).
+- Despliegue automatizado LAN para Ubuntu 24.04/26.04 (`infrastructure/compose/docker-compose.lan.yml` y `infrastructure/scripts/deploy-ubuntu.sh`), más persistencia de clave Ed25519 en `xisdesk-signaling` (`XISDESK_SIGNALING_KEYPAIR_FILE`) y permisos `/data` en `Dockerfile.server`.
 
 ## [0.8.0-phase8] — 2026-12-19
 
