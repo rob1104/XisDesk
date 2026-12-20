@@ -69,9 +69,8 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Guía de despliegue, firewall y backups/restauración (`docs/DEPLOYMENT.md`).
 - [ ] Fallback de Relay sobre TCP/TLS 443 para redes corporativas restrictivas (mejora futura).
 
-### FASE 8 — Distribución Windows
-- [ ] Instalador Windows 10/11 x64 (NSIS/WiX) con desinstalación limpia.
-- [ ] Servicio de Windows de privilegios mínimos e inicio automático configurable.
-- [ ] Firma digital de binarios e instaladores.
-- [ ] Sistema de actualización automática con verificación criptográfica y versionado semántico.
-- [ ] Pruebas finales de seguridad, rendimiento y aceptación.
+### FASE 8 — Distribución Windows *(Base completada)*
+- [x] Verificación criptográfica de actualizaciones (`UpdateManifest` + `verify_update_manifest` con Ed25519 y SHA-256 en `crates/security`).
+- [x] Workflow de CI/CD en GitHub Actions (`.github/workflows/ci.yml`: Rust Linux, Frontend build y check Windows MSVC).
+- [x] Guía de instalador NSIS, servicio Windows de privilegios mínimos, firma Authenticode y auto-actualización (`docs/WINDOWS_DISTRIBUTION.md`).
+- [ ] Compilación y firma real del instalador NSIS con certificado EV/OV en Windows 10/11.

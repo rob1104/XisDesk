@@ -4,6 +4,14 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.8.0-phase8] — 2026-12-19
+
+### Added
+- `UpdateManifest` y `verify_update_manifest` (Ed25519 + SHA-256) en `xisdesk-security`.
+- Workflow CI/CD `.github/workflows/ci.yml` (checks en Linux, build del frontend Vue 3/Quasar y check nativo en `windows-latest`).
+- Guía de distribución Windows `docs/WINDOWS_DISTRIBUTION.md` (NSIS, servicio de privilegios mínimos, Authenticode y actualizaciones verificadas).
+- Excepción `!.env.prod.example` en `.gitignore` para versionar la plantilla de entorno de producción.
+
 ## [0.7.0-phase7] — 2026-12-19
 
 ### Added

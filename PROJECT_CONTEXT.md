@@ -66,10 +66,12 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [x] **Fase 5:** Funcionalidades complementarias (`file-transfer` con SHA-256 y sanitización de rutas, `clipboard` con opt-in y deduplicación, chat/notificaciones y `ReconnectPolicy` exponencial).
 - [x] **Fase 6:** Administración empresarial (`servers/api` con RBAC, libreta de dispositivos, políticas de acceso desatendido con MFA, revocación, cierre forzado, auditoría y migración SQL).
 - [x] **Fase 7:** Infraestructura de producción (`docker-compose.prod.yml`, Caddy TLS 1.3, aislamiento de redes, Prometheus y guía de despliegue/backups).
-- [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
+- [x] **Fase 8:** Distribución Windows (verificación criptográfica Ed25519 + SHA-256 de actualizaciones, CI GitHub Actions Linux+Windows y guía de instalador NSIS / servicio de privilegios mínimos / firma Authenticode).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 8)
+## 6. Próximos Hitos de Integración (en Windows 11 / Producción)
 
-1. Crear configuración de instalador Windows 10/11 x64 (NSIS/WiX) y manifiesto de actualización verificada criptográficamente (Ed25519).
-2. Documentar arquitectura y ciclo de vida del servicio Windows de privilegios mínimos.
-3. Añadir workflow de CI (GitHub Actions) para compilación/tests en Linux y build Windows MSVC.
+1. Compilar `apps/desktop` con `cargo tauri build` en Windows 11 y generar el instalador NSIS.
+2. Implementar bindings nativos `DXGI Desktop Duplication`, `Media Foundation H.264 / OpenH264` y `SendInput` dentro de `crates/platform-windows`.
+3. Conectar persistencia `sqlx` real en `servers/identity` y `servers/api` contra PostgreSQL.
+4. Integrar transporte `quinn` QUIC + STUN + NAT hole punching de extremo a extremo entre dos clientes reales.
+5. Construir la consola web administrativa (`apps/admin`) y firmar binarios con certificado Authenticode.

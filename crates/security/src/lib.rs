@@ -290,4 +290,93 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn update_manifest_verifies_signature_and_artifact_hash() -> Result<()> {
+        let release_key = DeviceKeypair::generate();
+        let artifact = b"xisdesk-0.8.0-x64-setup.exe-bytes";
+        let manifest = UpdateManifest::sign(
+            &release_key,
+            "0.8.0".to_string(),
+            "stable".to_string(),
+            "windows-x86_64".to_string(),
+            "https://updates.xisdesk.local/xisdesk-0.8.0.exe".to_string(),
+            artifact,
+        )?;
+
+        verify_update_manifest(&manifest, artifact, &release_key.public_key_hex())?;
+        assert!(verify_update_manifest(
+            &manifest,
+            b"tampered-binary",
+            &release_key.public_key_hex()
+        )
+        .is_err());
+        Ok(())
+    }
+}
+
+/// Manifiesto de actualización firmado criptográficamente con Ed25519.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateManifest {
+    pub version: String,
+    pub channel: String,
+    pub platform: String,
+    pub download_url: String,
+    pub sha256_hex: String,
+    pub signature_hex: String,
+}
+
+impl UpdateManifest {
+    fn canonical_message(
+        version: &str,
+        channel: &str,
+        platform: &str,
+        download_url: &str,
+        sha256_hex: &str,
+    ) -> String {
+        format!("{version}|{channel}|{platform}|{download_url}|{sha256_hex}")
+    }
+
+    pub fn sign(
+        signer: &DeviceKeypair,
+        version: String,
+        channel: String,
+        platform: String,
+        download_url: String,
+        artifact_bytes: &[u8],
+    ) -> Result<Self> {
+        let hash = sha256_hex(artifact_bytes);
+        let msg = Self::canonical_message(&version, &channel, &platform, &download_url, &hash);
+        let signature_hex = signer.sign_hex(msg.as_bytes());
+        Ok(Self {
+            version,
+            channel,
+            platform,
+            download_url,
+            sha256_hex: hash,
+            signature_hex,
+        })
+    }
+}
+
+/// Verifica la firma Ed25519 del manifiesto y el hash SHA-256 del artefacto descargado.
+pub fn verify_update_manifest(
+    manifest: &UpdateManifest,
+    artifact_bytes: &[u8],
+    trusted_pubkey_hex: &str,
+) -> Result<()> {
+    let msg = UpdateManifest::canonical_message(
+        &manifest.version,
+        &manifest.channel,
+        &manifest.platform,
+        &manifest.download_url,
+        &manifest.sha256_hex,
+    );
+    DeviceKeypair::verify_hex(trusted_pubkey_hex, msg.as_bytes(), &manifest.signature_hex)?;
+
+    let actual_hash = sha256_hex(artifact_bytes);
+    if actual_hash != manifest.sha256_hex {
+        return Err(SecurityError::InvalidSignature);
+    }
+    Ok(())
 }
