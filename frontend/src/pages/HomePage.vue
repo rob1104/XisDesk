@@ -7,10 +7,14 @@ import { useAppStore } from '../stores/appStore'
 import {
   acceptIncomingSession,
   listenIncomingSession,
+  listenRemoteChat,
+  listenSessionAuthRequired,
   listenSessionRejected,
   listenSessionStatus,
   rejectIncomingSession,
   requestRemoteSession,
+  sendChatMessage,
+  type ChatMessage,
   type IncomingSessionEvent,
   type SavedDeviceRecord,
 } from '../services/ipc'
@@ -34,11 +38,17 @@ const activeSuggestionIdx = ref(-1)
 const statusMessage = ref<string | null>(null)
 const statusError = ref<string | null>(null)
 const incoming = ref<IncomingSessionEvent | null>(null)
+const hostSessionActive = ref(false)
+const hostChatOpen = ref(false)
+const hostChatMessages = ref<ChatMessage[]>([])
+const hostChatInput = ref('')
+const hostChatUnread = ref(0)
 
-// Diálogo de contraseña al conectar
+// Diálogo de contraseña al conectar (se abre automáticamente si el host tiene contraseña)
 const passwordDialogOpen = ref(false)
 const pendingConnectTarget = ref('')
 const connectPassword = ref('')
+const passwordHint = ref('Introduce la contraseña de acceso desatendido o espera a que el usuario acepte tu solicitud.')
 
 // Diálogo para guardar / renombrar / agrupar dispositivo
 const editDialogOpen = ref(false)
@@ -63,20 +73,58 @@ onMounted(async () => {
     }),
   )
   unlisteners.push(
+    await listenSessionAuthRequired((ev) => {
+      pendingConnectTarget.value = ev.host_device_id
+      connectPassword.value = ''
+      passwordHint.value =
+        'Este equipo permite contraseña de acceso desatendido. Introdúcela ahora o espera a que el usuario acepte manualmente.'
+      passwordDialogOpen.value = true
+    }),
+  )
+  unlisteners.push(
     await listenSessionRejected((ev) => {
+      passwordDialogOpen.value = false
       statusError.value = `Sesión rechazada: ${ev.reason}`
     }),
   )
   unlisteners.push(
     await listenSessionStatus((ev) => {
       if (ev.state === 'active' && ev.role === 'controller') {
+        passwordDialogOpen.value = false
         void router.push('/remote')
       } else if (ev.state === 'active' && ev.role === 'host') {
+        hostSessionActive.value = true
         statusMessage.value = 'Sesión activa: compartiendo tu pantalla.'
+      } else if (ev.state === 'closed') {
+        hostSessionActive.value = false
+        hostChatOpen.value = false
+        hostChatMessages.value = []
       } else if (ev.state === 'error' && ev.detail) {
         statusError.value = ev.detail
       } else if (ev.state === 'signaling_disconnected') {
         store.onlineConnected = false
+      }
+    }),
+  )
+  unlisteners.push(
+    await listenRemoteChat((msg) => {
+      hostChatMessages.value.push(msg)
+      if (!hostChatOpen.value) {
+        hostChatUnread.value += 1
+        $q.notify({
+          type: 'info',
+          message: `${msg.sender_name}: ${msg.text}`,
+          actions: [
+            {
+              label: 'Abrir chat',
+              color: 'white',
+              handler: () => {
+                hostChatOpen.value = true
+                hostChatUnread.value = 0
+              },
+            },
+          ],
+        })
       }
     }),
   )
@@ -333,6 +381,18 @@ async function handleReject(): Promise<void> {
     statusError.value = err instanceof Error ? err.message : String(err)
   }
 }
+
+async function handleSendHostChat(): Promise<void> {
+  const text = hostChatInput.value.trim()
+  if (!text) return
+  hostChatInput.value = ''
+  try {
+    const sent = await sendChatMessage(text)
+    hostChatMessages.value.push(sent)
+  } catch (err) {
+    $q.notify({ type: 'warning', message: err instanceof Error ? err.message : String(err) })
+  }
+}
 </script>
 
 <template>
@@ -409,18 +469,6 @@ async function handleReject(): Promise<void> {
           </div>
         </div>
       </div>
-
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        icon="lock"
-        aria-label="Conectar con contraseña"
-        @click="openPasswordConnect()"
-      >
-        <q-tooltip>Conectar usando contraseña desatendida</q-tooltip>
-      </q-btn>
 
       <q-btn
         flat
@@ -881,30 +929,104 @@ async function handleReject(): Promise<void> {
       </q-list>
     </div>
 
-    <!-- Diálogo: Conectar con contraseña -->
+    <!-- Diálogo: Conectar con contraseña (se abre automáticamente si el host tiene contraseña) -->
     <q-dialog v-model="passwordDialogOpen">
-      <q-card style="min-width: 360px">
+      <q-card style="min-width: 380px">
         <q-card-section>
-          <div class="text-h6">Conectar con contraseña</div>
+          <div class="text-h6">Acceso desatendido disponible</div>
           <div class="text-caption text-grey mono-id">{{ formatId(pendingConnectTarget) }}</div>
+          <div class="text-body2 text-grey-4 q-mt-xs">{{ passwordHint }}</div>
         </q-card-section>
-        <q-card-section>
+        <q-card-section class="q-pt-none">
           <q-input
             v-model="connectPassword"
             outlined
             dense
             type="password"
-            label="Contraseña de acceso desatendido"
+            label="Contraseña (opcional si aceptan manualmente)"
             autofocus
             @keyup.enter="submitPasswordConnect"
           />
         </q-card-section>
         <q-card-actions align="right" class="q-px-md q-pb-md">
-          <q-btn flat label="Cancelar" v-close-popup />
-          <q-btn unelevated color="primary" label="Conectar" @click="submitPasswordConnect" />
+          <q-btn flat label="Esperar aceptación" v-close-popup />
+          <q-btn unelevated color="primary" label="Entrar con contraseña" @click="submitPasswordConnect" />
         </q-card-actions>
       </q-card>
     </q-dialog>
+
+    <!-- Chat flotante para el equipo anfitrión durante una sesión activa -->
+    <template v-if="hostSessionActive">
+      <q-btn
+        v-if="!hostChatOpen"
+        fab-mini
+        color="primary"
+        icon="chat"
+        class="fixed-bottom-right q-ma-md"
+        style="z-index: 1500"
+        @click="
+          () => {
+            hostChatOpen = true
+            hostChatUnread = 0
+          }
+        "
+      >
+        <q-badge v-if="hostChatUnread > 0" color="negative" floating>{{ hostChatUnread }}</q-badge>
+      </q-btn>
+
+      <div v-else class="host-chat-panel column shadow-8">
+        <div class="row items-center justify-between q-px-sm q-py-xs bg-dark text-white">
+          <div class="row items-center q-gutter-xs">
+            <q-icon name="chat" size="16px" color="primary" />
+            <span class="text-subtitle2">Chat de sesión</span>
+          </div>
+          <q-btn flat dense round size="xs" icon="close" @click="hostChatOpen = false" />
+        </div>
+        <div class="col q-pa-sm column q-gutter-xs no-wrap" style="overflow-y: auto">
+          <div
+            v-if="hostChatMessages.length === 0"
+            class="text-caption text-grey text-center q-mt-md"
+          >
+            Sin mensajes aún.
+          </div>
+          <div
+            v-for="msg in hostChatMessages"
+            :key="msg.id"
+            class="q-px-sm q-py-xs"
+            style="border-radius: 8px; max-width: 85%"
+            :class="
+              msg.sender_device_id === store.device?.device_id
+                ? 'bg-primary text-white self-end'
+                : 'bg-grey-8 text-white self-start'
+            "
+          >
+            <div class="text-caption text-weight-bold" style="font-size: 11px; opacity: 0.8">
+              {{ msg.sender_device_id === store.device?.device_id ? 'Tú' : msg.sender_name }}
+            </div>
+            <div class="text-body2" style="word-break: break-word">{{ msg.text }}</div>
+          </div>
+        </div>
+        <div class="row items-center no-wrap q-pa-xs q-gutter-xs bg-dark">
+          <input
+            v-model="hostChatInput"
+            type="text"
+            class="col"
+            style="background: transparent; border: none; outline: none; color: #fff; font-size: 13px; padding: 4px 6px"
+            placeholder="Responder..."
+            @keyup.enter="handleSendHostChat"
+          />
+          <q-btn
+            unelevated
+            dense
+            round
+            size="sm"
+            color="primary"
+            icon="send"
+            @click="handleSendHostChat"
+          />
+        </div>
+      </div>
+    </template>
 
     <!-- Diálogo: Guardar / Renombrar / Grupo -->
     <q-dialog v-model="editDialogOpen">
@@ -1026,5 +1148,17 @@ async function handleReject(): Promise<void> {
 }
 .autocomplete-thumb--empty {
   background: rgba(148, 163, 184, 0.14);
+}
+.host-chat-panel {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 300px;
+  height: 360px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #141923;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 1500;
 }
 </style>

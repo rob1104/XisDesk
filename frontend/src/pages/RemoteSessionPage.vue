@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -7,17 +7,26 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
 import {
   disconnectSession,
+  fileToBase64,
+  listenRemoteChat,
   listenRemoteClipboard,
   listenRemoteFrame,
   listenRemoteMonitors,
+  requestRemoteMonitors,
   selectRemoteMonitor,
+  sendChatMessage,
   sendClipboardText,
+  sendFileBytesOverSession,
   sendInputEvent,
+  setClipboardSyncEnabled,
   setStreamQuality,
+  type ChatMessage,
   type MonitorInfo,
   type MouseButton,
   type SpecialCombo,
 } from '../services/ipc'
+
+const ALL_MONITORS_ID = 999
 
 const $q = useQuasar()
 const router = useRouter()
@@ -35,10 +44,21 @@ const selectedMonitorId = ref(0)
 
 // Calidad de conexión
 const qualityPreset = ref<'low' | 'balanced' | 'high' | 'native'>('high')
-const targetFps = ref(24)
+const targetFps = ref(30)
 
-// Portapapeles por sesión (opt-in)
+// Portapapeles bidireccional automático
 const clipboardEnabled = ref(true)
+
+// Chat de sesión
+const chatOpen = ref(false)
+const chatMessages = ref<ChatMessage[]>([])
+const chatInput = ref('')
+const unreadChat = ref(0)
+const chatScrollEl = ref<HTMLElement | null>(null)
+
+// Drag & Drop directo sobre la pantalla remota
+const isDraggingFile = ref(false)
+const sendingDropped = ref(false)
 
 const frameDataUrl = ref<string | null>(null)
 const remoteWidth = ref(0)
@@ -55,10 +75,15 @@ const monitorOptions = computed(() => {
   if (monitors.value.length === 0) {
     return [{ label: 'Monitor 1', value: 0 }]
   }
-  return monitors.value.map((m, idx) => ({
-    label: `Mon ${idx + 1} (${m.width}×${m.height})${m.is_primary ? ' ★' : ''}`,
-    value: m.id,
-  }))
+  return monitors.value.map((m, idx) => {
+    if (m.id === ALL_MONITORS_ID) {
+      return { label: `Todas (${m.width}×${m.height})`, value: m.id }
+    }
+    return {
+      label: `Mon ${idx + 1} (${m.width}×${m.height})${m.is_primary ? ' ★' : ''}`,
+      value: m.id,
+    }
+  })
 })
 
 const qualityOptions = [
@@ -100,7 +125,10 @@ function captureThumbnail(dataUrl: string): void {
   const img = new Image()
   img.onload = () => {
     const thumbW = 320
-    const thumbH = Math.max(1, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * thumbW))
+    const thumbH = Math.max(
+      1,
+      Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * thumbW),
+    )
     const canvas = document.createElement('canvas')
     canvas.width = thumbW
     canvas.height = thumbH
@@ -115,6 +143,35 @@ function captureThumbnail(dataUrl: string): void {
     }
   }
   img.src = dataUrl
+}
+
+function scrollChatToBottom(): void {
+  void nextTick(() => {
+    if (chatScrollEl.value) {
+      chatScrollEl.value.scrollTop = chatScrollEl.value.scrollHeight
+    }
+  })
+}
+
+function toggleChat(): void {
+  chatOpen.value = !chatOpen.value
+  if (chatOpen.value) {
+    unreadChat.value = 0
+    scrollChatToBottom()
+  }
+}
+
+async function handleSendChat(): Promise<void> {
+  const text = chatInput.value.trim()
+  if (!text) return
+  chatInput.value = ''
+  try {
+    const sent = await sendChatMessage(text)
+    chatMessages.value.push(sent)
+    scrollChatToBottom()
+  } catch (err) {
+    $q.notify({ type: 'warning', message: err instanceof Error ? err.message : String(err) })
+  }
 }
 
 function onKeyDown(e: KeyboardEvent): void {
@@ -152,25 +209,36 @@ onMounted(async () => {
     await listenRemoteMonitors((list) => {
       monitors.value = list
       const primary = list.find((m) => m.is_primary)
-      if (primary) {
+      if (primary && !list.some((m) => m.id === selectedMonitorId.value)) {
         selectedMonitorId.value = primary.id
       }
     }),
   )
   unlisteners.push(
-    await listenRemoteClipboard(async (payload) => {
+    await listenRemoteClipboard((payload) => {
       if (!clipboardEnabled.value) return
-      try {
-        await navigator.clipboard.writeText(payload.text)
+      // El backend Rust ya escribió el portapapeles nativo vía arboard; notificar de forma discreta.
+      void navigator.clipboard.writeText(payload.text).catch(() => {})
+    }),
+  )
+  unlisteners.push(
+    await listenRemoteChat((msg) => {
+      chatMessages.value.push(msg)
+      if (!chatOpen.value) {
+        unreadChat.value += 1
         $q.notify({
           type: 'info',
-          message: 'Portapapeles actualizado desde el equipo remoto.',
+          message: `${msg.sender_name}: ${msg.text}`,
+          actions: [{ label: 'Abrir', color: 'white', handler: () => toggleChat() }],
         })
-      } catch {
-        // Algunos contextos bloquean escritura sin interacción de usuario.
+      } else {
+        scrollChatToBottom()
       }
     }),
   )
+
+  // Solicitar lista de monitores AHORA que los listeners de Vue ya están registrados.
+  void requestRemoteMonitors().catch(() => {})
 })
 
 onBeforeUnmount(() => {
@@ -201,12 +269,27 @@ async function applyQuality(): Promise<void> {
         ? { maxWidth: 1280, jpegQuality: 68 }
         : qualityPreset.value === 'native'
           ? { maxWidth: 0, jpegQuality: 88 }
-          : { maxWidth: 1600, jpegQuality: 72 }
+          : { maxWidth: 1600, jpegQuality: 74 }
   try {
     await setStreamQuality(settings.maxWidth, settings.jpegQuality, targetFps.value)
   } catch (err) {
     $q.notify({ type: 'warning', message: err instanceof Error ? err.message : String(err) })
   }
+}
+
+async function toggleClipboard(): Promise<void> {
+  clipboardEnabled.value = !clipboardEnabled.value
+  try {
+    await setClipboardSyncEnabled(clipboardEnabled.value)
+  } catch {
+    // ignorar si no hay sesión activa
+  }
+  $q.notify({
+    type: 'info',
+    message: clipboardEnabled.value
+      ? 'Portapapeles automático activado.'
+      : 'Portapapeles automático pausado.',
+  })
 }
 
 async function handleSendClipboard(): Promise<void> {
@@ -224,6 +307,31 @@ async function handleSendClipboard(): Promise<void> {
     $q.notify({ type: 'positive', message: 'Portapapeles enviado al equipo remoto.' })
   } catch (err) {
     $q.notify({ type: 'warning', message: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+async function handleDropFiles(e: DragEvent): Promise<void> {
+  isDraggingFile.value = false
+  const files = e.dataTransfer?.files
+  if (!files || files.length === 0) return
+  sendingDropped.value = true
+  try {
+    const list = Array.from(files)
+    for (const file of list) {
+      const b64 = await fileToBase64(file)
+      await sendFileBytesOverSession(file.name, b64)
+    }
+    $q.notify({
+      type: 'positive',
+      message:
+        list.length === 1
+          ? `Archivo "${list[0]?.name}" enviado a Descargas/XisDesk.`
+          : `${list.length} archivos enviados a Descargas/XisDesk.`,
+    })
+  } catch (err) {
+    $q.notify({ type: 'negative', message: err instanceof Error ? err.message : String(err) })
+  } finally {
+    sendingDropped.value = false
   }
 }
 
@@ -291,7 +399,6 @@ function handleMouseButton(e: MouseEvent, pressed: boolean): void {
   if (!button) return
   pendingMove = null
   const coords = mapCoords(e)
-  // Enviar posición y clic de inmediato sin esperar a movimientos previos.
   if (coords) {
     void sendInputEvent({
       type: 'mouse_move',
@@ -328,6 +435,8 @@ async function handleDisconnect(): Promise<void> {
   } finally {
     frameDataUrl.value = null
     frameCount.value = 0
+    chatMessages.value = []
+    chatOpen.value = false
     void router.push('/')
   }
 }
@@ -345,7 +454,6 @@ async function setFullscreenState(next: boolean): Promise<void> {
     store.remoteFullscreen = next
     toolbarExpanded.value = !next
   } catch {
-    // fallback visual para que al menos se maximice el lienzo en WebView2
     isFullscreen.value = next
     store.remoteFullscreen = next
     toolbarExpanded.value = !next
@@ -355,6 +463,10 @@ async function setFullscreenState(next: boolean): Promise<void> {
 async function toggleFullscreen(): Promise<void> {
   await setFullscreenState(!isFullscreen.value)
 }
+
+function isMyMessage(msg: ChatMessage): boolean {
+  return msg.sender_device_id === store.device?.device_id
+}
 </script>
 
 <template>
@@ -362,6 +474,9 @@ async function toggleFullscreen(): Promise<void> {
     ref="viewportEl"
     class="remote-shell"
     :class="isFullscreen ? 'remote-shell--fullscreen' : ''"
+    @dragover.prevent="isDraggingFile = true"
+    @dragleave.self="isDraggingFile = false"
+    @drop.prevent="handleDropFiles"
   >
     <!-- Barra de herramientas delgada estilo AnyDesk/RustDesk -->
     <div
@@ -379,7 +494,7 @@ async function toggleFullscreen(): Promise<void> {
         options-dense
         dark
         class="toolbar-select q-mr-xs"
-        style="min-width: 112px"
+        style="min-width: 132px"
         @update:model-value="handleSelectMonitor"
       >
         <template #prepend>
@@ -450,10 +565,10 @@ async function toggleFullscreen(): Promise<void> {
         size="sm"
         :color="clipboardEnabled ? 'primary' : 'grey-5'"
         icon="content_paste"
-        @click="clipboardEnabled = !clipboardEnabled"
+        @click="toggleClipboard"
       >
         <q-tooltip>
-          Portapapeles {{ clipboardEnabled ? 'activado' : 'desactivado' }} (clic para alternar)
+          Portapapeles automático {{ clipboardEnabled ? 'activo' : 'pausado' }}
         </q-tooltip>
       </q-btn>
 
@@ -467,7 +582,21 @@ async function toggleFullscreen(): Promise<void> {
         aria-label="Enviar portapapeles"
         @click="handleSendClipboard"
       >
-        <q-tooltip>Enviar portapapeles local al equipo remoto</q-tooltip>
+        <q-tooltip>Forzar envío de portapapeles local</q-tooltip>
+      </q-btn>
+
+      <q-btn
+        flat
+        dense
+        round
+        size="sm"
+        :color="chatOpen ? 'primary' : 'grey-3'"
+        icon="chat"
+        aria-label="Chat"
+        @click="toggleChat"
+      >
+        <q-badge v-if="unreadChat > 0" color="negative" floating>{{ unreadChat }}</q-badge>
+        <q-tooltip>Chat de sesión</q-tooltip>
       </q-btn>
 
       <q-btn
@@ -531,7 +660,9 @@ async function toggleFullscreen(): Promise<void> {
         aria-label="Pantalla completa"
         @click="toggleFullscreen"
       >
-        <q-tooltip>{{ isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa' }}</q-tooltip>
+        <q-tooltip>
+          {{ isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa' }}
+        </q-tooltip>
       </q-btn>
 
       <q-btn
@@ -553,7 +684,7 @@ async function toggleFullscreen(): Promise<void> {
       <span class="text-caption q-ml-xs">XisDesk</span>
     </div>
 
-    <!-- Lienzo de escritorio remoto a pantalla completa sin bordes ni desperdicio -->
+    <!-- Lienzo de escritorio remoto a pantalla completa sin bordes -->
     <div
       class="remote-canvas"
       :class="{ 'remote-canvas--scroll': aspectMode === 'actual' }"
@@ -579,6 +710,65 @@ async function toggleFullscreen(): Promise<void> {
           Conéctate desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto y espera a
           que el equipo anfitrión acepte la conexión.
         </div>
+      </div>
+
+      <!-- Overlay de arrastrar y soltar archivos -->
+      <div v-if="isDraggingFile || sendingDropped" class="drop-overlay flex flex-center column">
+        <q-icon name="cloud_upload" size="64px" color="primary" />
+        <div class="text-h6 text-white q-mt-sm">
+          {{
+            sendingDropped
+              ? 'Enviando archivo al equipo remoto…'
+              : 'Suelta aquí para enviar el archivo a Descargas/XisDesk'
+          }}
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel flotante de Chat de sesión -->
+    <div v-if="chatOpen" class="chat-panel column shadow-8">
+      <div class="chat-header row items-center justify-between q-px-sm q-py-xs">
+        <div class="row items-center q-gutter-xs">
+          <q-icon name="chat" size="16px" color="primary" />
+          <span class="text-subtitle2">Chat de sesión</span>
+        </div>
+        <q-btn flat dense round size="xs" icon="close" @click="chatOpen = false" />
+      </div>
+
+      <div ref="chatScrollEl" class="chat-messages col q-pa-sm column q-gutter-xs no-wrap">
+        <div v-if="chatMessages.length === 0" class="text-caption text-grey-5 text-center q-mt-md">
+          Inicia una conversación con el equipo remoto.
+        </div>
+        <div
+          v-for="msg in chatMessages"
+          :key="msg.id"
+          class="chat-bubble q-px-sm q-py-xs"
+          :class="isMyMessage(msg) ? 'chat-bubble--mine self-end' : 'chat-bubble--peer self-start'"
+        >
+          <div class="text-caption text-weight-bold" style="font-size: 11px; opacity: 0.8">
+            {{ isMyMessage(msg) ? 'Tú' : msg.sender_name }}
+          </div>
+          <div class="text-body2" style="word-break: break-word">{{ msg.text }}</div>
+        </div>
+      </div>
+
+      <div class="chat-input row items-center no-wrap q-pa-xs q-gutter-xs">
+        <input
+          v-model="chatInput"
+          type="text"
+          class="col chat-text-field"
+          placeholder="Escribe un mensaje..."
+          @keyup.enter="handleSendChat"
+        />
+        <q-btn
+          unelevated
+          dense
+          round
+          size="sm"
+          color="primary"
+          icon="send"
+          @click="handleSendChat"
+        />
       </div>
     </div>
   </div>
@@ -662,6 +852,7 @@ async function toggleFullscreen(): Promise<void> {
 }
 
 .remote-canvas {
+  position: relative;
   flex: 1;
   width: 100%;
   height: 100%;
@@ -712,5 +903,67 @@ async function toggleFullscreen(): Promise<void> {
   object-fit: contain;
   cursor: default;
   user-select: none;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 12px;
+  border: 3px dashed var(--brand-primary);
+  border-radius: 12px;
+  background: rgba(10, 18, 12, 0.8);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.chat-panel {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 300px;
+  height: 360px;
+  border-radius: 10px;
+  background: #141923;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f3f4f6;
+  z-index: 25;
+  overflow: hidden;
+}
+
+.chat-header {
+  background: #0f131b;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.chat-messages {
+  overflow-y: auto;
+}
+
+.chat-bubble {
+  max-width: 85%;
+  border-radius: 8px;
+}
+
+.chat-bubble--mine {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.chat-bubble--peer {
+  background: #232a36;
+  color: #e5e7eb;
+}
+
+.chat-input {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: #0f131b;
+}
+
+.chat-text-field {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f3f4f6;
+  font-size: 13px;
+  padding: 4px 6px;
 }
 </style>

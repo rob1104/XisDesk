@@ -6,11 +6,14 @@ mod updater;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+use xisdesk_capture::SessionControlCommand;
 use xisdesk_core::{AppConfig, BrandConfig, SystemInfo};
 use xisdesk_device::{normalize_device_id, DeviceIdentity};
 use xisdesk_input::InputEvent;
@@ -18,13 +21,13 @@ use xisdesk_network::{
     AccountAuthResponse, DevicePublicRecord, IdentityClient, RegisterDevicePayload,
     SavedDeviceRecord, SignalingClient, UpsertSavedDevicePayload,
 };
-use xisdesk_capture::SessionControlCommand;
-use xisdesk_protocol::{SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
+use xisdesk_protocol::{ChatMessage, SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use xisdesk_security::{generate_nonce_hex, hash_password, verify_password, DeviceKeypair};
 
 use crate::session_runner::{
-    send_clipboard_via_relay, send_control_via_relay, send_file_via_relay, send_input_via_relay,
-    start_relay_session, ActiveSession, SessionStatusEvent,
+    send_chat_via_relay, send_clipboard_via_relay, send_control_via_relay,
+    send_file_bytes_via_relay, send_file_via_relay, send_input_via_relay, start_relay_session,
+    ActiveSession, SessionStatusEvent,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +40,12 @@ struct IncomingSessionEvent {
 struct SessionRejectedEvent {
     session_id: String,
     reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionAuthRequiredEvent {
+    session_id: String,
+    host_device_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -377,8 +386,9 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
                 )
             };
 
-            if let (Some(stored_hash), Some(incoming_pwd)) = (hash_opt, password.as_deref()) {
-                if verify_password(incoming_pwd, &stored_hash) {
+            if let (Some(stored_hash), Some(incoming_pwd)) = (hash_opt.as_ref(), password.as_deref())
+            {
+                if verify_password(incoming_pwd, stored_hash) {
                     if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
                         let _ = tx.send(SignalingMessage::SessionAccept {
                             session_id,
@@ -403,21 +413,46 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
                 }
             }
 
-            if !allow_interactive {
+            // Si el host tiene contraseña configurada y aún no la enviaron, avisar al controlador
+            // para que pueda introducirla MIENTRAS espera aceptación manual en pantalla.
+            if hash_opt.is_some() && password.is_none() {
+                if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
+                    let _ = tx.send(SignalingMessage::SessionAuthRequired {
+                        session_id,
+                        host_device_id,
+                    });
+                }
+            }
+
+            if !allow_interactive && hash_opt.is_none() {
                 if let Some(tx) = state.signaling_tx.lock().await.as_ref() {
                     let _ = tx.send(SignalingMessage::SessionReject {
                         session_id,
-                        reason: "este equipo solo permite conexiones con contraseña".to_string(),
+                        reason: "este equipo no permite conexiones interactivas".to_string(),
                     });
                 }
                 return;
             }
 
+            if allow_interactive {
+                let _ = app.emit(
+                    "signaling-incoming-session",
+                    IncomingSessionEvent {
+                        session_id: session_id.to_string(),
+                        controller_device_id,
+                    },
+                );
+            }
+        }
+        SignalingMessage::SessionAuthRequired {
+            session_id,
+            host_device_id,
+        } => {
             let _ = app.emit(
-                "signaling-incoming-session",
-                IncomingSessionEvent {
+                "signaling-session-auth-required",
+                SessionAuthRequiredEvent {
                     session_id: session_id.to_string(),
-                    controller_device_id,
+                    host_device_id,
                 },
             );
         }
@@ -640,6 +675,75 @@ async fn send_file_over_session(
 }
 
 #[tauri::command]
+async fn request_remote_monitors(state: State<'_, AppState>) -> Result<(), String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_control_via_relay(&relay, &SessionControlCommand::RequestMonitors).await
+}
+
+#[tauri::command]
+async fn set_clipboard_sync_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let guard = state.active_session.lock().await;
+    if let Some(session) = guard.as_ref() {
+        session
+            .clipboard_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_chat_message(state: State<'_, AppState>, text: String) -> Result<ChatMessage, String> {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("el mensaje no puede estar vacío".to_string());
+    }
+    let (sender_id, sender_name) = {
+        let guard = state
+            .identity
+            .lock()
+            .map_err(|_| "no se pudo acceder al estado de identidad".to_string())?;
+        (guard.device_id.clone(), guard.display_name.clone())
+    };
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_chat_via_relay(&relay, sender_id, sender_name, trimmed).await
+}
+
+#[tauri::command]
+async fn send_file_bytes_over_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_name: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let data = BASE64_STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("archivo codificado inválido: {e}"))?;
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_file_bytes_via_relay(&app, &relay, file_name, data).await
+}
+
+#[tauri::command]
 async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.active_session.lock().await;
     if let Some(session) = guard.take() {
@@ -759,9 +863,13 @@ pub fn run() {
             reject_incoming_session,
             send_input_event,
             select_remote_monitor,
+            request_remote_monitors,
             set_stream_quality,
+            set_clipboard_sync_enabled,
             send_clipboard_text,
+            send_chat_message,
             send_file_over_session,
+            send_file_bytes_over_session,
             disconnect_session,
             check_for_update,
             install_update

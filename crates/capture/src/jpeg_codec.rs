@@ -18,9 +18,13 @@ pub const RELAY_MSG_SESSION_CONTROL: u8 = 0x13;
 pub const RELAY_MSG_CLIPBOARD_TEXT: u8 = 0x14;
 pub const RELAY_MSG_FILE_MSG: u8 = 0x15;
 pub const RELAY_MSG_VIDEO_CHUNK: u8 = 0x16;
+pub const RELAY_MSG_CHAT: u8 = 0x17;
 
-/// Tamaño de cada fragmento de frame JPEG sobre Relay UDP (permite frames HD/FullHD sin pérdida de calidad).
-pub const VIDEO_CHUNK_SIZE: usize = 24_000;
+/// ID virtual para capturar todos los monitores combinados (escritorio virtual completo).
+pub const ALL_MONITORS_ID: u32 = 999;
+
+/// Tamaño de cada fragmento de frame JPEG sobre Relay UDP (48 KB reduce datagramas a la mitad).
+pub const VIDEO_CHUNK_SIZE: usize = 48_000;
 /// Encabezado: [tag:1][frame_id:4][chunk_idx:2][total_chunks:2][orig_w:2][orig_h:2] = 13 bytes.
 pub const VIDEO_CHUNK_HEADER_LEN: usize = 13;
 

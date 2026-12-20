@@ -211,6 +211,25 @@ async fn process_message(
                 password,
             });
         }
+        SignalingMessage::SessionAuthRequired {
+            session_id,
+            host_device_id,
+        } => {
+            let controller_id = state
+                .pending
+                .read()
+                .await
+                .get(&session_id)
+                .map(|s| s.controller_device_id.clone());
+            if let Some(ctrl_id) = controller_id {
+                if let Some(ctrl_tx) = state.peers.read().await.get(&ctrl_id) {
+                    let _ = ctrl_tx.send(SignalingMessage::SessionAuthRequired {
+                        session_id,
+                        host_device_id,
+                    });
+                }
+            }
+        }
         SignalingMessage::SessionAccept {
             session_id,
             host_candidates,

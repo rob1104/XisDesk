@@ -58,6 +58,11 @@ pub enum SignalingMessage {
         #[serde(default)]
         password: Option<String>,
     },
+    /// Aviso opcional enviado por el host al controlador indicando que puede introducir contraseña desatendida mientras espera aceptación.
+    SessionAuthRequired {
+        session_id: Uuid,
+        host_device_id: String,
+    },
     /// Aceptación de sesión por el host.
     SessionAccept {
         session_id: Uuid,

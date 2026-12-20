@@ -7,19 +7,24 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
-use xisdesk_capture::{CaptureBackend, CaptureError, MonitorInfo, PixelFormat, RawFrame};
+use xisdesk_capture::{
+    CaptureBackend, CaptureError, MonitorInfo, PixelFormat, RawFrame, ALL_MONITORS_ID,
+};
 
-/// Captura de pantalla nativa para Windows 10/11 (MVP con `EnumDisplayMonitors` + `BitBlt` BGRA8).
-/// La aceleración GPU por DXGI Desktop Duplication se agregará sobre este mismo trait.
+/// Captura de pantalla nativa para Windows 10/11 con soporte real de múltiples monitores
+/// y modo virtual "Todas las pantallas" (`ALL_MONITORS_ID`).
 #[derive(Debug, Default)]
 pub struct WindowsDxgiCapture {
     selected_monitor: u32,
+    /// Buffer reutilizable para evitar asignar varios MB en cada frame.
+    scratch_buf: Vec<u8>,
 }
 
 impl WindowsDxgiCapture {
     pub fn new() -> Self {
         Self {
             selected_monitor: 0,
+            scratch_buf: Vec::new(),
         }
     }
 
@@ -73,16 +78,49 @@ unsafe extern "system" fn enum_monitor_proc(
     BOOL(1)
 }
 
+fn build_monitor_list() -> Vec<MonitorInfo> {
+    let mut ctx = EnumContext {
+        monitors: Vec::new(),
+    };
+    let ptr = (&mut ctx as *mut EnumContext) as isize;
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_monitor_proc), LPARAM(ptr));
+    }
+
+    // Si hay 2 o más monitores físicos, agregar opción virtual "Todas las pantallas".
+    if ctx.monitors.len() > 1 {
+        let min_x = ctx.monitors.iter().map(|m| m.offset_x).min().unwrap_or(0);
+        let min_y = ctx.monitors.iter().map(|m| m.offset_y).min().unwrap_or(0);
+        let max_x = ctx
+            .monitors
+            .iter()
+            .map(|m| m.offset_x + m.width as i32)
+            .max()
+            .unwrap_or(0);
+        let max_y = ctx
+            .monitors
+            .iter()
+            .map(|m| m.offset_y + m.height as i32)
+            .max()
+            .unwrap_or(0);
+        ctx.monitors.push(MonitorInfo {
+            id: ALL_MONITORS_ID,
+            name: "Todas las pantallas".to_string(),
+            width: (max_x - min_x).max(1) as u32,
+            height: (max_y - min_y).max(1) as u32,
+            offset_x: min_x,
+            offset_y: min_y,
+            is_primary: false,
+            refresh_rate_hz: 60,
+        });
+    }
+
+    ctx.monitors
+}
+
 impl CaptureBackend for WindowsDxgiCapture {
     fn list_monitors(&self) -> xisdesk_capture::Result<Vec<MonitorInfo>> {
-        let mut ctx = EnumContext {
-            monitors: Vec::new(),
-        };
-        let ptr = (&mut ctx as *mut EnumContext) as isize;
-        unsafe {
-            let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_monitor_proc), LPARAM(ptr));
-        }
-        Ok(ctx.monitors)
+        Ok(build_monitor_list())
     }
 
     fn select_monitor(&mut self, monitor_id: u32) -> xisdesk_capture::Result<()> {
@@ -96,7 +134,7 @@ impl CaptureBackend for WindowsDxgiCapture {
     }
 
     fn capture_frame(&mut self) -> xisdesk_capture::Result<RawFrame> {
-        let monitors = self.list_monitors()?;
+        let monitors = build_monitor_list();
         let monitor = monitors
             .into_iter()
             .find(|m| m.id == self.selected_monitor)
@@ -105,7 +143,10 @@ impl CaptureBackend for WindowsDxgiCapture {
         let width = monitor.width as i32;
         let height = monitor.height as i32;
         let stride = (monitor.width as usize) * 4;
-        let mut data = vec![0u8; stride * (monitor.height as usize)];
+        let needed = stride * (monitor.height as usize);
+        if self.scratch_buf.len() != needed {
+            self.scratch_buf.resize(needed, 0);
+        }
 
         unsafe {
             let screen_dc = GetDC(None);
@@ -143,7 +184,7 @@ impl CaptureBackend for WindowsDxgiCapture {
                 bitmap,
                 0,
                 monitor.height,
-                Some(data.as_mut_ptr().cast()),
+                Some(self.scratch_buf.as_mut_ptr().cast()),
                 &mut bi,
                 DIB_RGB_COLORS,
             );
@@ -172,7 +213,7 @@ impl CaptureBackend for WindowsDxgiCapture {
             stride,
             format: PixelFormat::Bgra8,
             timestamp_us,
-            data,
+            data: self.scratch_buf.clone(),
         })
     }
 }

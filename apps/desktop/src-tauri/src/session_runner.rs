@@ -1,9 +1,10 @@
 //! Bucle en vivo de Host y Controlador sobre el Relay ciego UDP de XisDesk:
-//! - Video JPEG con calidad/resolución/FPS ajustables en vivo.
-//! - Múltiples monitores (enumeración y cambio en caliente).
-//! - Entrada remota (`SendInput`).
-//! - Portapapeles bidireccional de texto.
-//! - Transferencia bidireccional de archivos en chunks con verificación SHA-256.
+//! - Video JPEG en chunks de 48 KB con hash de cambios y codificación fuera del runtime async.
+//! - Múltiples monitores (Monitor 1, Monitor 2, ... y Todas las pantallas) con offset de entrada real.
+//! - Entrada remota (`SendInput`) sin bloqueo.
+//! - Portapapeles bidireccional automático de texto mediante API nativa (`arboard`).
+//! - Chat bidireccional en sesión (`ChatMessage`).
+//! - Transferencia bidireccional de archivos (ruta o bytes arrastrados) con verificación SHA-256.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,12 +15,13 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use xisdesk_capture::{
     encode_raw_frame_hq_jpeg, fast_frame_hash, split_video_into_chunks, unpack_relay_video_packet,
-    CaptureBackend, MonitorInfo, SessionControlCommand, VideoFrameReassembler,
+    CaptureBackend, MonitorInfo, SessionControlCommand, VideoFrameReassembler, RELAY_MSG_CHAT,
     RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
     RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
@@ -27,13 +29,13 @@ use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, Transfe
 use xisdesk_input::{InputBackend, InputEvent};
 use xisdesk_network::RelayClient;
 use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
-use xisdesk_protocol::PeerRole;
+use xisdesk_protocol::{ChatMessage, PeerRole};
 use xisdesk_security::sha256_hex;
 
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 1600;
-const DEFAULT_JPEG_QUALITY: u8 = 72;
-const DEFAULT_FPS: u8 = 24;
-const UDP_FILE_CHUNK_SIZE: usize = 24_000;
+const DEFAULT_JPEG_QUALITY: u8 = 74;
+const DEFAULT_FPS: u8 = 30;
+const UDP_FILE_CHUNK_SIZE: usize = 32_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteFrameEvent {
@@ -96,6 +98,7 @@ pub struct ActiveSession {
     pub stop_flag: Arc<AtomicBool>,
     pub relay: Arc<RelayClient>,
     pub role: PeerRole,
+    pub clipboard_enabled: Arc<AtomicBool>,
 }
 
 impl ActiveSession {
@@ -252,6 +255,84 @@ fn handle_incoming_file_msg(
     }
 }
 
+fn spawn_clipboard_watcher(
+    relay: Arc<RelayClient>,
+    stop_flag: Arc<AtomicBool>,
+    clipboard_enabled: Arc<AtomicBool>,
+    last_hash: Arc<Mutex<String>>,
+) {
+    tokio::spawn(async move {
+        // Leer hash inicial para no reenviar contenido previo al iniciar la sesión.
+        if let Ok(Some(initial)) = tokio::task::spawn_blocking(|| {
+            arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok())
+        })
+        .await
+        {
+            if let Ok(mut g) = last_hash.lock() {
+                *g = sha256_hex(initial.as_bytes());
+            }
+        }
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if !clipboard_enabled.load(Ordering::SeqCst) {
+                continue;
+            }
+            let text_opt = tokio::task::spawn_blocking(|| {
+                arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok())
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let Some(text) = text_opt else {
+                continue;
+            };
+            if text.is_empty() || text.len() > 24_000 {
+                continue;
+            }
+            let h = sha256_hex(text.as_bytes());
+            let changed = {
+                if let Ok(mut g) = last_hash.lock() {
+                    if *g != h {
+                        *g = h;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let _ = send_clipboard_via_relay(&relay, text).await;
+            }
+        }
+    });
+}
+
+fn apply_remote_clipboard(
+    app: &AppHandle,
+    clipboard_enabled: &AtomicBool,
+    last_hash: &Arc<Mutex<String>>,
+    clip: ClipboardTextPayload,
+) {
+    if !clipboard_enabled.load(Ordering::SeqCst) {
+        return;
+    }
+    let h = sha256_hex(clip.text.as_bytes());
+    if let Ok(mut g) = last_hash.lock() {
+        *g = h;
+    }
+    let text_for_os = clip.text.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text_for_os);
+        }
+    });
+    let _ = app.emit("remote-clipboard", clip);
+}
+
 /// Conecta al Relay ciego UDP e inicia el bucle de **Host** o **Controlador**.
 pub async fn start_relay_session(
     app: AppHandle,
@@ -278,6 +359,9 @@ pub async fn start_relay_session(
     );
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let clipboard_enabled = Arc::new(AtomicBool::new(true));
+    let last_clip_hash = Arc::new(Mutex::new(String::new()));
+
     let _ = app.emit(
         "session-status",
         SessionStatusEvent {
@@ -288,12 +372,31 @@ pub async fn start_relay_session(
         },
     );
 
+    spawn_clipboard_watcher(
+        relay.clone(),
+        stop_flag.clone(),
+        clipboard_enabled.clone(),
+        last_clip_hash.clone(),
+    );
+
     match role {
         PeerRole::Host => {
-            spawn_host_loops(app, relay.clone(), stop_flag.clone());
+            spawn_host_loops(
+                app,
+                relay.clone(),
+                stop_flag.clone(),
+                clipboard_enabled.clone(),
+                last_clip_hash,
+            );
         }
         PeerRole::Controller => {
-            spawn_controller_loop(app, relay.clone(), stop_flag.clone());
+            spawn_controller_loop(
+                app,
+                relay.clone(),
+                stop_flag.clone(),
+                clipboard_enabled.clone(),
+                last_clip_hash,
+            );
         }
     }
 
@@ -301,28 +404,45 @@ pub async fn start_relay_session(
         stop_flag,
         relay,
         role,
+        clipboard_enabled,
     })
 }
 
-async fn send_monitor_list(relay: &RelayClient) {
-    let monitors: Vec<MonitorInfo> = WindowsDxgiCapture::new()
-        .list_monitors()
-        .unwrap_or_default();
+async fn send_monitor_list(relay: &RelayClient) -> Vec<MonitorInfo> {
+    let monitors: Vec<MonitorInfo> = tokio::task::spawn_blocking(|| {
+        WindowsDxgiCapture::new()
+            .list_monitors()
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     if let Ok(packet) = encode_tagged_json(RELAY_MSG_MONITOR_LIST, &monitors) {
         let _ = relay.send_opaque(&packet).await;
     }
+    monitors
 }
 
-fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<AtomicBool>) {
+fn spawn_host_loops(
+    app: AppHandle,
+    relay: Arc<RelayClient>,
+    stop_flag: Arc<AtomicBool>,
+    clipboard_enabled: Arc<AtomicBool>,
+    last_clip_hash: Arc<Mutex<String>>,
+) {
     let settings = Arc::new(Mutex::new(HostStreamSettings::default()));
+    let monitors_cache = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
 
     // Enviar lista inicial de monitores al controlador.
     let relay_mon = relay.clone();
+    let cache_init = monitors_cache.clone();
     tokio::spawn(async move {
-        send_monitor_list(&relay_mon).await;
+        let list = send_monitor_list(&relay_mon).await;
+        if let Ok(mut g) = cache_init.lock() {
+            *g = list;
+        }
     });
 
-    // Tarea de captura y envío de frames JPEG al controlador.
+    // Tarea de captura y envío de frames JPEG en chunks de 48 KB fuera del runtime async.
     let relay_tx = relay.clone();
     let stop_tx = stop_flag.clone();
     let app_tx = app.clone();
@@ -342,7 +462,6 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
             let prev_hash = last_hash;
             let force_keyframe = last_sent.elapsed() >= Duration::from_millis(900);
 
-            // Capturar, verificar cambios y codificar JPEG fuera del runtime async para no bloquear clics.
             let work = tokio::task::spawn_blocking(move || {
                 let _ = capture.select_monitor(current.selected_monitor);
                 let res = capture.capture_frame().map(|raw| {
@@ -370,7 +489,6 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                     last_sent = std::time::Instant::now();
                     frame_id = frame_id.wrapping_add(1);
                     let chunks = split_video_into_chunks(frame_id, orig_w, orig_h, &jpeg);
-                    // Sin sleep entre chunks: en Windows sleep(300us) duerme ~15.6ms por chunk.
                     for chunk in &chunks {
                         if let Err(err) = relay_tx.send_opaque(chunk).await {
                             tracing::warn!(error = %err, "error al enviar chunk de video por relay");
@@ -378,9 +496,7 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                         }
                     }
                 }
-                Ok(Ok(None)) => {
-                    // Pantalla sin cambios: no gastar CPU ni ancho de banda.
-                }
+                Ok(Ok(None)) => {}
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "error al codificar frame JPEG");
                 }
@@ -398,7 +514,8 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                 }
             }
 
-            let target_interval = Duration::from_millis((1000u64 / u64::from(current.fps.clamp(1, 30))).max(16));
+            let target_interval =
+                Duration::from_millis((1000u64 / u64::from(current.fps.clamp(1, 30))).max(16));
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
@@ -406,7 +523,7 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
         }
     });
 
-    // Tarea de recepción: entrada (`SendInput`), control de calidad/monitor, portapapeles y archivos.
+    // Tarea de recepción: entrada (`SendInput`), control de calidad/monitor, portapapeles, chat y archivos.
     let stop_rx = stop_flag;
     let app_rx = app;
     let relay_rx = relay;
@@ -421,7 +538,23 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                     }
                     match packet[0] {
                         RELAY_MSG_INPUT_EVENT => {
-                            if let Ok(event) = serde_json::from_slice::<InputEvent>(&packet[1..]) {
+                            if let Ok(mut event) =
+                                serde_json::from_slice::<InputEvent>(&packet[1..])
+                            {
+                                // Traducir coordenadas locales del monitor seleccionado al escritorio virtual.
+                                if let InputEvent::MouseMove {
+                                    ref mut x,
+                                    ref mut y,
+                                    monitor_id,
+                                } = event
+                                {
+                                    if let Ok(cache) = monitors_cache.lock() {
+                                        if let Some(m) = cache.iter().find(|m| m.id == monitor_id) {
+                                            *x += m.offset_x;
+                                            *y += m.offset_y;
+                                        }
+                                    }
+                                }
                                 if let Err(err) = input.inject(&event) {
                                     tracing::warn!(error = %err, "error al inyectar evento SendInput");
                                 }
@@ -449,7 +582,10 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                                         }
                                     }
                                     SessionControlCommand::RequestMonitors => {
-                                        send_monitor_list(&relay_rx).await;
+                                        let list = send_monitor_list(&relay_rx).await;
+                                        if let Ok(mut g) = monitors_cache.lock() {
+                                            *g = list;
+                                        }
                                     }
                                 }
                             }
@@ -458,7 +594,17 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
                             if let Ok(clip) =
                                 serde_json::from_slice::<ClipboardTextPayload>(&packet[1..])
                             {
-                                let _ = app_rx.emit("remote-clipboard", clip);
+                                apply_remote_clipboard(
+                                    &app_rx,
+                                    &clipboard_enabled,
+                                    &last_clip_hash,
+                                    clip,
+                                );
+                            }
+                        }
+                        RELAY_MSG_CHAT => {
+                            if let Ok(chat) = serde_json::from_slice::<ChatMessage>(&packet[1..]) {
+                                let _ = app_rx.emit("remote-chat", chat);
                             }
                         }
                         RELAY_MSG_FILE_MSG => {
@@ -480,11 +626,16 @@ fn spawn_host_loops(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<Atom
     });
 }
 
-fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc<AtomicBool>) {
+fn spawn_controller_loop(
+    app: AppHandle,
+    relay: Arc<RelayClient>,
+    stop_flag: Arc<AtomicBool>,
+    clipboard_enabled: Arc<AtomicBool>,
+    last_clip_hash: Arc<Mutex<String>>,
+) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut reassembler = VideoFrameReassembler::new();
-        // Solicitar lista de monitores por si se perdió el paquete inicial.
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
             &SessionControlCommand::RequestMonitors,
@@ -540,7 +691,17 @@ fn spawn_controller_loop(app: AppHandle, relay: Arc<RelayClient>, stop_flag: Arc
                             if let Ok(clip) =
                                 serde_json::from_slice::<ClipboardTextPayload>(&packet[1..])
                             {
-                                let _ = app.emit("remote-clipboard", clip);
+                                apply_remote_clipboard(
+                                    &app,
+                                    &clipboard_enabled,
+                                    &last_clip_hash,
+                                    clip,
+                                );
+                            }
+                        }
+                        RELAY_MSG_CHAT => {
+                            if let Ok(chat) = serde_json::from_slice::<ChatMessage>(&packet[1..]) {
+                                let _ = app.emit("remote-chat", chat);
                             }
                         }
                         RELAY_MSG_FILE_MSG => {
@@ -583,7 +744,29 @@ pub async fn send_clipboard_via_relay(relay: &RelayClient, text: String) -> Resu
     relay.send_opaque(&packet).await.map_err(|e| e.to_string())
 }
 
-/// Envía un archivo por chunks de `24 KB` con verificación SHA-256 al final.
+/// Envía un mensaje de chat al par remoto y devuelve la estructura para mostrarla localmente.
+pub async fn send_chat_via_relay(
+    relay: &RelayClient,
+    sender_device_id: String,
+    sender_name: String,
+    text: String,
+) -> Result<ChatMessage, String> {
+    let msg = ChatMessage {
+        id: Uuid::now_v7(),
+        sender_device_id,
+        sender_name,
+        text,
+        timestamp_unix: Utc::now().timestamp(),
+    };
+    let packet = encode_tagged_json(RELAY_MSG_CHAT, &msg)?;
+    relay
+        .send_opaque(&packet)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(msg)
+}
+
+/// Envía un archivo desde ruta local por chunks de `32 KB` con verificación SHA-256 al final.
 pub async fn send_file_via_relay(
     app: &AppHandle,
     relay: &RelayClient,
@@ -597,13 +780,27 @@ pub async fn send_file_via_relay(
         .to_string();
 
     let data = std::fs::read(&path).map_err(|e| format!("no se pudo leer archivo: {e}"))?;
+    send_file_bytes_via_relay(app, relay, file_name, data).await
+}
+
+/// Envía un archivo desde bytes en memoria (útil para arrastrar y soltar en la pantalla remota).
+pub async fn send_file_bytes_via_relay(
+    app: &AppHandle,
+    relay: &RelayClient,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<String, String> {
+    let safe_name = sanitize_relative_path(&file_name)
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .to_string();
     let total_bytes = data.len() as u64;
     let hash = sha256_hex(&data);
     let transfer_id = Uuid::now_v7();
 
     let offer = FileTransferMessage::Offer {
         transfer_id,
-        relative_path: file_name.clone(),
+        relative_path: safe_name.clone(),
         total_bytes,
         sha256_hex: hash.clone(),
         is_sensitive: false,
@@ -636,7 +833,7 @@ pub async fn send_file_via_relay(
             "file-transfer-progress",
             FileTransferProgressEvent {
                 transfer_id: transfer_id.to_string(),
-                file_name: file_name.clone(),
+                file_name: safe_name.clone(),
                 direction: "send".to_string(),
                 bytes_transferred: offset as u64,
                 total_bytes,
@@ -645,8 +842,8 @@ pub async fn send_file_via_relay(
                 detail: None,
             },
         );
-        // Pequeña pausa para evitar saturar el socket UDP local/LAN.
-        tokio::time::sleep(Duration::from_millis(8)).await;
+        // Ceder turno brevemente sin dormir 15ms en Windows.
+        tokio::task::yield_now().await;
     }
 
     let complete = FileTransferMessage::Complete {
@@ -662,7 +859,7 @@ pub async fn send_file_via_relay(
         "file-transfer-progress",
         FileTransferProgressEvent {
             transfer_id: transfer_id.to_string(),
-            file_name,
+            file_name: safe_name,
             direction: "send".to_string(),
             bytes_transferred: total_bytes,
             total_bytes,

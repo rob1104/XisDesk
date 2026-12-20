@@ -367,3 +367,60 @@ export async function installUpdate(
     isPortable,
   })
 }
+
+export interface ChatMessage {
+  id: string
+  sender_device_id: string
+  sender_name: string
+  text: string
+  timestamp_unix: number
+}
+
+export interface SessionAuthRequiredEvent {
+  session_id: string
+  host_device_id: string
+}
+
+export async function requestRemoteMonitors(): Promise<void> {
+  return invoke<void>('request_remote_monitors')
+}
+
+export async function setClipboardSyncEnabled(enabled: boolean): Promise<void> {
+  return invoke<void>('set_clipboard_sync_enabled', { enabled })
+}
+
+export async function sendChatMessage(text: string): Promise<ChatMessage> {
+  return invoke<ChatMessage>('send_chat_message', { text })
+}
+
+export async function sendFileBytesOverSession(
+  fileName: string,
+  dataBase64: string,
+): Promise<string> {
+  return invoke<string>('send_file_bytes_over_session', { fileName, dataBase64 })
+}
+
+export async function listenSessionAuthRequired(
+  handler: (payload: SessionAuthRequiredEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<SessionAuthRequiredEvent>('signaling-session-auth-required', (event) =>
+    handler(event.payload),
+  )
+}
+
+export async function listenRemoteChat(
+  handler: (payload: ChatMessage) => void,
+): Promise<UnlistenFn> {
+  return listen<ChatMessage>('remote-chat', (event) => handler(event.payload))
+}
+
+export async function fileToBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
