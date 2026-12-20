@@ -38,13 +38,13 @@ El **MVP (Fases 2 + 3 + núcleo de Fase 4)** permitirá demostrar una sesión re
 - [x] Plantilla `docker-compose.dev.yml` (PostgreSQL + Redis opcional) y `Dockerfile.server` multi-stage.
 - [ ] Transporte completo `quinn` QUIC + STUN + NAT hole punching en clientes (se completará junto con Fase 4).
 
-### FASE 4 — Escritorio remoto
-- [ ] Definir traits `CaptureBackend` e `InputBackend`.
-- [ ] Implementar captura DXGI Desktop Duplication (y fallback Windows Graphics Capture) en `crates/platform-windows`.
-- [ ] Codificación/decodificación H.264 (Media Foundation HW + OpenH264 SW).
-- [ ] Transmisión de video adaptativa (resolución, FPS, bitrate configurable).
-- [ ] Visualización en el cliente con escalado y pantalla completa.
-- [ ] Control de mouse y teclado (`SendInput`) y envío de combinaciones especiales.
+### FASE 4 — Escritorio remoto *(Base multiplataforma completada)*
+- [x] Definir traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder` e `InputBackend`.
+- [x] Framing de video/entrada sobre `xisdesk_protocol` y escalado de coordenadas.
+- [x] Controlador adaptativo de calidad, bitrate, FPS y escala (`AdaptiveBitrateController`).
+- [x] Estructura aislada `crates/platform-windows` (DXGI / WGC / `SendInput`).
+- [x] Vista `RemoteSessionPage.vue` con barra de controles (monitor, calidad, FPS, escala, atajos, pantalla completa).
+- [ ] Bindings nativos DXGI Desktop Duplication, Media Foundation H.264/OpenH264 y `SendInput` (requiere compilación y pruebas en Windows 10/11).
 
 ### FASE 5 — Funcionalidades complementarias
 - [ ] Transferencia bidireccional de archivos (explorador dual, carpetas, progreso, cancelación, reanudación, verificación BLAKE3/SHA-256).

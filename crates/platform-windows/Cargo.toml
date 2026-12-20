@@ -1,0 +1,13 @@
+[package]
+name = "xisdesk-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xisdesk-capture.workspace = true
+xisdesk-input.workspace = true

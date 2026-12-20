@@ -4,6 +4,14 @@ Todos los cambios notables de este proyecto se documentarán en este archivo sig
 
 ## [Unreleased]
 
+## [0.4.0-phase4] — 2026-12-19
+
+### Added
+- Crate `xisdesk-capture`: traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder`, `AdaptiveBitrateController` y framing binario para `ChannelId::Video`.
+- Crate `xisdesk-input`: trait `InputBackend`, `InputEvent`, `SpecialCombo`, escalado de coordenadas y framing binario para `ChannelId::Input`.
+- Crate `xisdesk-platform-windows`: aislamiento limpio de `WindowsDxgiCapture` y `WindowsSendInput` que reporta `UnsupportedPlatform` fuera de Windows para permitir builds/tests en Linux.
+- Actualización de `frontend/src/pages/RemoteSessionPage.vue` con controles de sesión (monitor, calidad, FPS, escala, atajos especiales y pantalla completa).
+
 ## [0.3.0-phase3] — 2026-12-19
 
 ### Added

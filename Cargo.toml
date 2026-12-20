@@ -7,6 +7,9 @@ members = [
     "crates/network",
     "crates/device",
     "crates/session",
+    "crates/capture",
+    "crates/input",
+    "crates/platform-windows",
     "servers/identity",
     "servers/signaling",
     "servers/relay",
@@ -18,7 +21,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0 OR MIT"
@@ -55,6 +58,8 @@ xisdesk-protocol = { path = "crates/protocol" }
 xisdesk-security = { path = "crates/security" }
 xisdesk-network = { path = "crates/network" }
 xisdesk-device = { path = "crates/device" }
+xisdesk-capture = { path = "crates/capture" }
+xisdesk-input = { path = "crates/input" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Contexto Maestro del Proyecto
 
-> **Estado del proyecto:** FASE 3 — Comunicación (completada).
+> **Estado del proyecto:** FASE 4 — Escritorio remoto (base multiplataforma completada; pendiente integración DXGI/Media Foundation nativa en Windows 10/11).
 > **Última actualización:** 2026-12-19
 
 ## 1. Resumen Ejecutivo
@@ -62,15 +62,15 @@ Este entorno es **Linux x86_64**. Por lo tanto:
 - [x] **Fase 1:** Auditoría del entorno, arquitectura definitiva, especificación de protocolo, modelo de seguridad, roadmap y documentación base.
 - [x] **Fase 2:** Base del proyecto (Cargo Workspace, 6 crates base, Tauri 2 host, Vue 3 + TypeScript + Quasar 2, branding centralizado XisDesk).
 - [x] **Fase 3:** Comunicación (mensajes tipados, tickets firmados Ed25519, anti-replay, `servers/identity`, `servers/signaling` WebSocket, `servers/relay` ciego UDP y Docker Compose dev).
-- [ ] **Fase 4:** Escritorio remoto (captura, codificación, transmisión, visualización, entrada remota).
+- [x] **Fase 4:** Escritorio remoto (traits `CaptureBackend`, `VideoEncoder`, `VideoDecoder`, `InputBackend`, controlador adaptativo, `platform-windows` aislado y vista `RemoteSessionPage.vue`; bindings nativos DXGI/WGC/`SendInput` pendientes de compilación en Windows 10/11 con Windows SDK).
 - [ ] **Fase 5:** Funcionalidades complementarias (archivos, portapapeles, chat, multimonitor, reconexión).
 - [ ] **Fase 6:** Administración empresarial (RBAC, grupos, auditoría, acceso desatendido, MFA).
 - [ ] **Fase 7:** Infraestructura de producción (Docker, TLS, observabilidad, backups).
 - [ ] **Fase 8:** Distribución Windows (instalador, servicio de privilegios mínimos, firma, auto-actualización).
 
-## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 4)
+## 6. Tareas Pendientes Inmediatas (Al aprobar Fase 5)
 
-1. Crear crates `capture` e `input` con traits multiplataforma (`CaptureBackend`, `InputBackend`, `VideoEncoder`, `VideoDecoder`).
-2. Crear crate `platform-windows` (`#[cfg(windows)]`) con captura DXGI Desktop Duplication / WGC e inyección `SendInput`.
-3. Integrar transporte QUIC (`quinn` + `rustls`) y pruebas de transmisión de video adaptativa.
-4. Conectar la vista `RemoteSessionPage.vue` para renderizar frames reales y enviar eventos de teclado/mouse.
+1. Implementar `crates/file-transfer` (chunks, reanudación, validación SHA-256, carpetas).
+2. Implementar `crates/clipboard` (sincronización texto/imagen habilitable por sesión).
+3. Implementar canal de chat y notificaciones de sesión en `crates/protocol` + frontend.
+4. Conectar `FileTransferPage.vue` a los comandos reales de transferencia.

@@ -4,7 +4,7 @@ Plataforma empresarial de acceso y asistencia remota enfocada en Windows 10/11 (
 
 Construida principalmente en **Rust**, **Tauri 2**, **Vue 3**, **TypeScript**, **Quasar 2**, **QUIC (`quinn`)**, **TLS 1.3** y **Axum + PostgreSQL**.
 
-> **Estado actual:** **Fase 3 completada** (protocolo tipado, tickets Ed25519 + anti-replay, `servers/identity`, `servers/signaling`, `servers/relay` ciego UDP y Docker Compose de desarrollo).
+> **Estado actual:** **Fase 4 (base multiplataforma) completada** (`capture`, `input`, `platform-windows` aislado, controlador adaptativo y vista `RemoteSessionPage.vue`; bindings nativos DXGI/Media Foundation/`SendInput` pendientes en Windows 10/11).
 
 ## Documentación principal
 
