@@ -23,13 +23,12 @@ pub use win_capture::WindowsDxgiCapture;
 #[cfg(windows)]
 pub use win_input::WindowsSendInput;
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use xisdesk_capture::CaptureBackend;
     use xisdesk_input::{InputBackend, InputEvent};
 
-    #[cfg(not(windows))]
     #[test]
     fn non_windows_selects_monitor_and_reports_unsupported() {
         let mut cap = WindowsDxgiCapture::new();
