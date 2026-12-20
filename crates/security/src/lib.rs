@@ -36,6 +36,12 @@ pub enum SecurityError {
     #[error("timestamp fuera de la ventana permitida")]
     TimestampOutOfWindow,
 
+    #[error("clave privada inválida")]
+    InvalidSecretKey,
+
+    #[error("error de E/S al persistir claves: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("error de serialización del ticket: {0}")]
     Serialization(#[from] serde_json::Error),
 }
@@ -57,6 +63,38 @@ impl DeviceKeypair {
         let signing_key = SigningKey::from_bytes(bytes);
         bytes.zeroize();
         Self { signing_key }
+    }
+
+    /// Carga la clave Ed25519 desde `path` o la genera y guarda si aún no existe.
+    /// Nota: en producción Windows se recomienda migrar a DPAPI / Credential Manager.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self> {
+        if path.exists() {
+            let raw = std::fs::read_to_string(path)?;
+            let mut decoded = hex_decode(raw.trim())?;
+            let len = decoded.len();
+            let mut secret: [u8; 32] = decoded
+                .as_slice()
+                .try_into()
+                .map_err(|_| SecurityError::InvalidSecretKey)?;
+            decoded.zeroize();
+            if len != 32 {
+                return Err(SecurityError::InvalidSecretKey);
+            }
+            return Ok(Self::from_secret_bytes(&mut secret));
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let keypair = Self::generate();
+        let mut secret = keypair.signing_key.to_bytes();
+        let encoded = hex_encode(&secret);
+        secret.zeroize();
+        std::fs::write(path, encoded)?;
+        Ok(keypair)
     }
 
     pub fn public_key_bytes(&self) -> [u8; 32] {

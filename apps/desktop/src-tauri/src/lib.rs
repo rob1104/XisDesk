@@ -363,6 +363,14 @@ fn identity_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("device_identity.json"))
 }
 
+fn keypair_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| format!("no se pudo resolver el directorio de configuración: {err}"))?;
+    Ok(dir.join("device_keypair.hex"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -379,7 +387,9 @@ pub fn run() {
             let path = identity_path(app.handle())?;
             let identity = DeviceIdentity::load_or_create(&path)
                 .map_err(|err| format!("error al inicializar identidad de dispositivo: {err}"))?;
-            let keypair = DeviceKeypair::generate();
+            let kp_path = keypair_path(app.handle())?;
+            let keypair = DeviceKeypair::load_or_create(&kp_path)
+                .map_err(|err| format!("error al inicializar clave del dispositivo: {err}"))?;
 
             tracing::info!(
                 product = %brand.product_name,
