@@ -1101,6 +1101,7 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .setup(|app| {
+            updater::cleanup_old_portable_exe();
             let brand = BrandConfig::default();
             let config = AppConfig::from_env().unwrap_or_default();
             let id_path = config_file(app.handle(), "device_identity.json")?;

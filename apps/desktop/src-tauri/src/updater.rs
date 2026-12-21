@@ -108,6 +108,71 @@ pub async fn check_for_update_impl(
     })
 }
 
+/// Elimina en silencio el binario anterior (`*.exe.old`) que quedó tras una auto-actualización portable.
+pub fn cleanup_old_portable_exe() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe_path) = std::env::current_exe() {
+        let old_path = exe_path.with_extension("exe.old");
+        if old_path.exists() {
+            let _ = std::fs::remove_file(&old_path);
+        }
+        let new_path = exe_path.with_extension("exe.new");
+        if new_path.exists() {
+            let _ = std::fs::remove_file(&new_path);
+        }
+    }
+}
+
+/// Reemplaza el ejecutable portable actual en su misma carpeta y ruta sin usar `cmd.exe` ni `powershell.exe`.
+/// Windows permite renombrar un `.exe` en ejecución, así que hacemos:
+/// 1) Escribir el binario verificado en `<exe>.new`.
+/// 2) Renombrar `<exe>` -> `<exe>.old`.
+/// 3) Renombrar `<exe>.new` -> `<exe>`.
+/// 4) Iniciar el nuevo `<exe>` y cerrar el proceso actual (con rollback automático si falla).
+#[cfg(target_os = "windows")]
+fn replace_portable_in_place(app: &AppHandle, bytes: &[u8]) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("no se pudo obtener la ruta del ejecutable actual: {e}"))?;
+    let new_exe = current_exe.with_extension("exe.new");
+    let old_exe = current_exe.with_extension("exe.old");
+
+    if old_exe.exists() {
+        let _ = std::fs::remove_file(&old_exe);
+    }
+    if new_exe.exists() {
+        let _ = std::fs::remove_file(&new_exe);
+    }
+
+    std::fs::write(&new_exe, bytes)
+        .map_err(|e| format!("no se pudo escribir el nuevo ejecutable en la carpeta portable: {e}"))?;
+
+    if let Err(e) = std::fs::rename(&current_exe, &old_exe) {
+        let _ = std::fs::remove_file(&new_exe);
+        return Err(format!("no se pudo renombrar el ejecutable actual: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&new_exe, &current_exe) {
+        // Revertir para no dejar la carpeta sin ejecutable.
+        let _ = std::fs::rename(&old_exe, &current_exe);
+        let _ = std::fs::remove_file(&new_exe);
+        return Err(format!("no se pudo activar la nueva versión: {e}"));
+    }
+
+    match std::process::Command::new(&current_exe).spawn() {
+        Ok(_) => {
+            app.exit(0);
+            Ok(())
+        }
+        Err(e) => {
+            // Revertir si Windows impidió iniciar el nuevo binario.
+            let _ = std::fs::rename(&current_exe, &new_exe);
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            let _ = std::fs::remove_file(&new_exe);
+            Err(format!("no se pudo reiniciar el ejecutable actualizado: {e}"))
+        }
+    }
+}
+
 pub async fn install_update_impl(
     app: &AppHandle,
     identity_url: &str,
@@ -141,7 +206,20 @@ pub async fn install_update_impl(
     {
         use tauri::Manager;
 
-        // Guardar en Descargas estándar sin usar cmd.exe ni powershell.exe para evitar falsos positivos.
+        // Modo portable: reemplazarse a sí mismo en la misma carpeta y ruta, cerrarse y reabrirse.
+        if is_portable {
+            match replace_portable_in_place(app, &bytes) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "reemplazo portable en sitio falló; usando respaldo en Descargas"
+                    );
+                }
+            }
+        }
+
+        // Instalador NSIS o respaldo si la carpeta portable es de solo lectura: guardar en Descargas.
         let updates_dir = app
             .path()
             .download_dir()
