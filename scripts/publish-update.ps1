@@ -24,6 +24,9 @@ Write-Host "==> Compilando XisDesk v$Version (instalable NSIS + portable)..." -F
 Push-Location $TauriDir
 try {
     cargo tauri build
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo tauri build falló con código $LASTEXITCODE. No se subió ninguna actualización."
+    }
 } finally {
     Pop-Location
 }

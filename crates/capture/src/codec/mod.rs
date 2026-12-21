@@ -4,7 +4,7 @@
 
 pub mod h264;
 
-pub use h264::{OpenH264Decoder, OpenH264Encoder};
+pub use h264::{H264EncoderSettings, OpenH264Decoder, OpenH264Encoder};
 
 use crate::{PixelFormat, RawFrame};
 
