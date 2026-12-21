@@ -342,7 +342,10 @@ async function handleInstallPortable(): Promise<void> {
         <!-- Menú principal -->
         <q-btn flat dense round size="sm" icon="menu" aria-label="Menú">
           <q-menu>
-            <q-list dense style="min-width: 245px">
+            <q-list dense style="min-width: 260px">
+              <q-item-label header class="q-py-xs text-caption text-uppercase text-grey">
+                Navegación
+              </q-item-label>
               <q-item clickable v-close-popup @click="router.push('/')">
                 <q-item-section avatar><q-icon name="home" size="18px" /></q-item-section>
                 <q-item-section>Inicio</q-item-section>
@@ -360,6 +363,9 @@ async function handleInstallPortable(): Promise<void> {
                 <q-item-section>Configuración</q-item-section>
               </q-item>
               <q-separator />
+              <q-item-label header class="q-py-xs text-caption text-uppercase text-grey">
+                Preferencias rápidas
+              </q-item-label>
               <q-item tag="label">
                 <q-item-section avatar><q-icon name="system_update_alt" size="18px" /></q-item-section>
                 <q-item-section>Minimizar a bandeja al cerrar</q-item-section>
@@ -382,6 +388,9 @@ async function handleInstallPortable(): Promise<void> {
                 <q-item-section>Instalar XisDesk en este equipo</q-item-section>
               </q-item>
               <q-separator />
+              <q-item-label header class="q-py-xs text-caption text-uppercase text-grey">
+                Sistema
+              </q-item-label>
               <q-item clickable v-close-popup @click="handleCheckUpdates">
                 <q-item-section avatar><q-icon name="system_update" size="18px" /></q-item-section>
                 <q-item-section>Buscar actualizaciones</q-item-section>
@@ -389,6 +398,13 @@ async function handleInstallPortable(): Promise<void> {
               <q-item clickable v-close-popup @click="router.push('/system')">
                 <q-item-section avatar><q-icon name="info" size="18px" /></q-item-section>
                 <q-item-section>Información del sistema</q-item-section>
+              </q-item>
+              <q-separator />
+              <q-item dense class="text-caption text-grey">
+                <q-item-section>
+                  {{ store.brand.product_name }} v{{ store.brand.version }}
+                  {{ store.isPortable ? '· Portable' : '' }}
+                </q-item-section>
               </q-item>
             </q-list>
           </q-menu>

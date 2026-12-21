@@ -115,9 +115,6 @@ onMounted(async () => {
         hostSessionActive.value = false
         hostChatOpen.value = false
         hostChatMessages.value = []
-        if (ev.state === 'remote_disconnected' && ev.role !== 'host' && ev.detail) {
-          $q.notify({ type: 'info', icon: 'link_off', message: ev.detail })
-        }
       } else if (ev.state === 'error' && ev.detail) {
         statusMessage.value = null
         statusError.value = formatFriendlyConnectionError(ev.detail)
@@ -529,6 +526,20 @@ async function handleHostDisconnect(): Promise<void> {
       </span>
 
       <q-btn
+        v-if="remoteId"
+        flat
+        dense
+        round
+        size="sm"
+        icon="close"
+        color="grey"
+        aria-label="Limpiar ID"
+        @click="remoteId = ''"
+      >
+        <q-tooltip>Limpiar ID</q-tooltip>
+      </q-btn>
+
+      <q-btn
         flat
         dense
         round
@@ -579,56 +590,145 @@ async function handleHostDisconnect(): Promise<void> {
       </template>
     </q-banner>
 
-    <!-- Cabecera hero: Este puesto de trabajo + ID grande -->
-    <div class="hero-strip column items-center q-py-lg q-px-md">
-      <div class="row items-center justify-center q-gutter-md flex-wrap">
-        <span class="text-subtitle1 text-grey">Este puesto de trabajo</span>
-        <span
-          class="text-h3 text-weight-bold mono-id hero-id cursor-pointer"
-          @click="copyDeviceId"
-        >
-          {{ store.formattedDeviceId }}
-          <q-tooltip>Clic para copiar ID</q-tooltip>
-        </span>
+    <!-- Cabecera hero estilo AnyDesk: Este puesto de trabajo + Guía rápida / Accesos -->
+    <div class="hero-strip q-py-lg q-px-lg" style="max-width: 1280px; width: 100%; margin: 0 auto">
+      <div class="row q-col-gutter-md items-stretch">
+        <!-- Tarjeta principal: Este puesto de trabajo -->
+        <div class="col-12 col-md-7">
+          <q-card
+            flat
+            bordered
+            class="hero-card hero-card--primary full-height column justify-between q-pa-md"
+          >
+            <div>
+              <div class="row items-center justify-between q-gutter-sm q-mb-sm">
+                <div class="row items-center q-gutter-xs">
+                  <q-icon name="computer" size="18px" color="primary" />
+                  <span class="text-subtitle2 text-weight-medium">Este puesto de trabajo</span>
+                </div>
+                <q-chip
+                  dense
+                  size="sm"
+                  :color="store.onlineConnected ? 'positive' : 'warning'"
+                  text-color="white"
+                  :icon="store.onlineConnected ? 'wifi' : 'wifi_off'"
+                  class="q-ma-none"
+                >
+                  {{ store.onlineConnected ? 'En línea · Listo' : 'Sin conexión' }}
+                </q-chip>
+              </div>
 
-        <div class="row items-center q-gutter-xs">
-          <q-btn
-            flat
-            dense
-            round
-            icon="info_outline"
-            aria-label="Información"
-            @click="router.push('/system')"
-          >
-            <q-tooltip>Información del sistema</q-tooltip>
-          </q-btn>
-          <q-btn
-            flat
-            dense
-            round
-            :icon="store.unattendedStatus.password_configured ? 'lock' : 'lock_open'"
-            :color="store.unattendedStatus.password_configured ? 'positive' : 'grey'"
-            aria-label="Seguridad"
-            @click="router.push('/security')"
-          >
-            <q-tooltip>
-              {{
-                store.unattendedStatus.password_configured
-                  ? 'Acceso desatendido protegido con contraseña'
-                  : 'Configurar contraseña de acceso desatendido'
-              }}
-            </q-tooltip>
-          </q-btn>
-          <q-btn
-            outline
-            dense
-            no-caps
-            color="primary"
-            icon="content_copy"
-            label="Copiar ID"
-            class="q-px-sm"
-            @click="copyDeviceId"
-          />
+              <div class="row items-center q-gutter-md flex-wrap q-mt-xs">
+                <span
+                  class="text-h3 text-weight-bold mono-id hero-id cursor-pointer"
+                  @click="copyDeviceId"
+                >
+                  {{ store.formattedDeviceId }}
+                  <q-tooltip>Clic para copiar tu ID</q-tooltip>
+                </span>
+                <q-btn
+                  unelevated
+                  dense
+                  no-caps
+                  color="primary"
+                  icon="content_copy"
+                  label="Copiar ID"
+                  class="q-px-md q-py-xs"
+                  @click="copyDeviceId"
+                />
+              </div>
+
+              <div class="text-caption text-grey q-mt-sm">
+                Comparte este ID con quien vaya a ayudarte. Solo podrán entrar si aceptas la
+                solicitud o usan tu contraseña desatendida.
+              </div>
+            </div>
+
+            <div class="row items-center q-gutter-sm flex-wrap q-mt-md">
+              <q-btn
+                outline
+                dense
+                no-caps
+                size="sm"
+                :icon="store.unattendedStatus.password_configured ? 'lock' : 'lock_open'"
+                :color="store.unattendedStatus.password_configured ? 'positive' : 'grey'"
+                :label="
+                  store.unattendedStatus.password_configured
+                    ? 'Acceso desatendido activo'
+                    : 'Configurar contraseña'
+                "
+                class="q-px-sm"
+                @click="router.push('/security')"
+              />
+              <q-btn
+                flat
+                dense
+                no-caps
+                size="sm"
+                icon="info_outline"
+                color="grey"
+                label="Info del equipo"
+                class="q-px-sm"
+                @click="router.push('/system')"
+              />
+            </div>
+          </q-card>
+        </div>
+
+        <!-- Tarjeta secundaria: Guía rápida + Accesos directos -->
+        <div class="col-12 col-md-5">
+          <q-card flat bordered class="hero-card full-height column justify-between q-pa-md">
+            <div>
+              <div class="row items-center q-gutter-xs q-mb-sm">
+                <q-icon name="tips_and_updates" size="18px" color="primary" />
+                <span class="text-subtitle2 text-weight-medium">Inicio rápido</span>
+              </div>
+              <div class="column q-gutter-xs text-caption">
+                <div class="row items-center no-wrap q-gutter-sm">
+                  <span class="step-badge">1</span>
+                  <span><strong>Recibir ayuda:</strong> comparte tu ID de la izquierda.</span>
+                </div>
+                <div class="row items-center no-wrap q-gutter-sm">
+                  <span class="step-badge">2</span>
+                  <span><strong>Conectar a otro PC:</strong> escribe su ID arriba y pulsa <em>Conectar</em>.</span>
+                </div>
+                <div class="row items-center no-wrap q-gutter-sm">
+                  <span class="step-badge">3</span>
+                  <span><strong>Varias sesiones:</strong> cada conexión se abre en su propia pestaña.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="row items-center q-gutter-xs flex-wrap q-mt-md">
+              <q-btn
+                flat
+                dense
+                no-caps
+                size="sm"
+                icon="folder_copy"
+                label="Archivos"
+                @click="router.push('/files')"
+              />
+              <q-btn
+                flat
+                dense
+                no-caps
+                size="sm"
+                icon="shield"
+                label="Seguridad"
+                @click="router.push('/security')"
+              />
+              <q-btn
+                flat
+                dense
+                no-caps
+                size="sm"
+                icon="settings"
+                label="Configuración"
+                @click="router.push('/settings')"
+              />
+            </div>
+          </q-card>
         </div>
       </div>
 
@@ -1221,6 +1321,26 @@ async function handleHostDisconnect(): Promise<void> {
 .hero-id {
   color: var(--brand-primary);
   letter-spacing: 0.06em;
+}
+.hero-card {
+  border-radius: 12px;
+  transition: border-color 0.15s ease;
+}
+.hero-card--primary {
+  border-left: 4px solid var(--brand-primary);
+}
+.step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(22, 163, 74, 0.18);
+  color: var(--brand-primary);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 .device-card {
   overflow: hidden;

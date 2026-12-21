@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
+import { useRouter } from 'vue-router'
 import { useAppStore } from '../stores/appStore'
 import { clearUnattendedPassword, setUnattendedPassword } from '../services/ipc'
 
 const $q = useQuasar()
+const router = useRouter()
 const store = useAppStore()
 
 const newPassword = ref('')
@@ -69,10 +71,22 @@ async function handleClear(): Promise<void> {
 
 <template>
   <div class="q-pa-lg" style="max-width: 720px; margin: 0 auto">
-    <div class="text-h5 text-weight-bold q-mb-xs">Seguridad y acceso desatendido</div>
-    <div class="text-body2 text-grey q-mb-lg">
-      Protege este equipo con una contraseña cifrada mediante <strong>Argon2id</strong> (nunca se
-      guarda en texto plano).
+    <div class="row items-center justify-between q-mb-md">
+      <div>
+        <div class="text-h5 text-weight-bold q-mb-xs">Seguridad y acceso desatendido</div>
+        <div class="text-body2 text-grey">
+          Protege este equipo con una contraseña cifrada mediante <strong>Argon2id</strong> (nunca se
+          guarda en texto plano).
+        </div>
+      </div>
+      <q-btn
+        flat
+        dense
+        no-caps
+        icon="arrow_back"
+        label="Volver"
+        @click="router.push('/')"
+      />
     </div>
 
     <q-card flat bordered>
