@@ -8,6 +8,7 @@ import { useAppStore } from '../stores/appStore'
 import {
   disconnectSession,
   fileToBase64,
+  getVideoStats,
   listenRemoteChat,
   listenRemoteClipboard,
   listenRemoteFrame,
@@ -27,6 +28,7 @@ import {
   type MonitorInfo,
   type MouseButton,
   type SpecialCombo,
+  type VideoStats,
 } from '../services/ipc'
 import { playChatChime } from '../utils/notifySound'
 
@@ -70,6 +72,7 @@ const frameDataUrl = ref<string | null>(null)
 const remoteWidth = ref(0)
 const remoteHeight = ref(0)
 const frameCount = ref(0)
+const videoStats = ref<VideoStats | null>(null)
 
 const unlisteners: UnlistenFn[] = []
 let lastMoveSent = 0
@@ -257,12 +260,34 @@ function captureCanvasThumbnail(sourceCanvas: HTMLCanvasElement): void {
 function startVideoRenderLoop(): void {
   if (renderLoopActive) return
   renderLoopActive = true
+  let lastKfRetry = performance.now()
   const tick = () => {
     if (!renderLoopActive) return
+    if (!hasH264Frame.value && performance.now() - lastKfRetry >= 1500) {
+      lastKfRetry = performance.now()
+      void requestRemoteKeyframe().catch(() => {})
+      void getVideoStats()
+        .then((st) => {
+          videoStats.value = st
+        })
+        .catch(() => {})
+    }
     if (!pullInFlight) {
       pullInFlight = true
       void pullLatestVideoFrame()
-        .then((buf) => {
+        .then((raw) => {
+          if (!raw) return
+          let buf: ArrayBuffer | null = null
+          if (raw instanceof ArrayBuffer) {
+            buf = raw
+          } else if (ArrayBuffer.isView(raw)) {
+            const viewBytes = raw as Uint8Array
+            const copy = new Uint8Array(viewBytes.byteLength)
+            copy.set(new Uint8Array(viewBytes.buffer, viewBytes.byteOffset, viewBytes.byteLength))
+            buf = copy.buffer
+          } else if (Array.isArray(raw)) {
+            buf = new Uint8Array(raw as number[]).buffer
+          }
           if (!buf || buf.byteLength < 8) return
           const view = new DataView(buf)
           const w = view.getUint32(0, true)
@@ -287,7 +312,9 @@ function startVideoRenderLoop(): void {
           ctx.putImageData(new ImageData(rgba, w, h), 0, 0)
           captureCanvasThumbnail(canvas)
         })
-        .catch(() => {})
+        .catch((err) => {
+          console.warn('Error obteniendo frame H.264:', err)
+        })
         .finally(() => {
           pullInFlight = false
         })
@@ -304,44 +331,53 @@ onMounted(async () => {
 
   if (!store.runtimeAvailable) return
 
-  // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent.
-  unlisteners.push(
-    await getCurrentWindow().onDragDropEvent(async (event) => {
-      if (event.payload.type === 'enter' || event.payload.type === 'over') {
-        isDraggingFile.value = true
-      } else if (event.payload.type === 'leave') {
-        isDraggingFile.value = false
-      } else if (event.payload.type === 'drop') {
-        isDraggingFile.value = false
-        const paths = event.payload.paths
-        if (!paths || paths.length === 0) return
-        sendingDropped.value = true
-        try {
-          for (const p of paths) {
-            await sendFileOverSession(p)
+  // Arrancar el bucle de video de inmediato antes de cualquier await de listeners secundarios.
+  startVideoRenderLoop()
+  void requestRemoteMonitors().catch(() => {})
+  void requestRemoteKeyframe().catch(() => {})
+
+  // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent sin bloquear si falla.
+  try {
+    unlisteners.push(
+      await getCurrentWindow().onDragDropEvent(async (event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          isDraggingFile.value = true
+        } else if (event.payload.type === 'leave') {
+          isDraggingFile.value = false
+        } else if (event.payload.type === 'drop') {
+          isDraggingFile.value = false
+          const paths = event.payload.paths
+          if (!paths || paths.length === 0) return
+          sendingDropped.value = true
+          try {
+            for (const p of paths) {
+              await sendFileOverSession(p)
+            }
+            $q.notify({
+              type: 'positive',
+              message:
+                paths.length === 1
+                  ? 'Archivo enviado a Escritorio.'
+                  : `${paths.length} archivos enviados a Escritorio.`,
+            })
+          } catch (err) {
+            $q.notify({
+              type: 'negative',
+              message: err instanceof Error ? err.message : String(err),
+            })
+          } finally {
+            sendingDropped.value = false
           }
-          $q.notify({
-            type: 'positive',
-            message:
-              paths.length === 1
-                ? 'Archivo enviado a Escritorio.'
-                : `${paths.length} archivos enviados a Escritorio.`,
-          })
-        } catch (err) {
-          $q.notify({
-            type: 'negative',
-            message: err instanceof Error ? err.message : String(err),
-          })
-        } finally {
-          sendingDropped.value = false
         }
-      }
-    }),
-  )
+      }),
+    )
+  } catch (err) {
+    console.warn('No se pudo registrar onDragDropEvent:', err)
+  }
 
   unlisteners.push(
     await listenRemoteFrame((payload) => {
-      // Respaldo para hosts antiguos en JPEG.
+      // Respaldo para hosts antiguos o fallback automático en JPEG HD.
       if (hasH264Frame.value) return
       const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
       remoteWidth.value = payload.width
@@ -385,10 +421,6 @@ onMounted(async () => {
       }
     }),
   )
-
-  startVideoRenderLoop()
-  void requestRemoteMonitors().catch(() => {})
-  void requestRemoteKeyframe().catch(() => {})
 })
 
 onBeforeUnmount(() => {
@@ -880,6 +912,14 @@ function isMyMessage(msg: ChatMessage): boolean {
         <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 520px">
           Conéctate desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto y espera a
           que el equipo anfitrión acepte la conexión.
+        </div>
+        <div v-if="videoStats" class="text-caption text-grey-6 q-mt-md mono-id">
+          H.264 · Chunks: {{ videoStats.chunks_rx }} · Frames: {{ videoStats.frames_completed }} ·
+          Decodificados: {{ videoStats.frames_decoded }} · Perdidos: {{ videoStats.frames_lost }}
+          <span v-if="videoStats.last_res"> · {{ videoStats.last_res }}</span>
+        </div>
+        <div v-if="videoStats?.last_error" class="text-caption text-negative q-mt-xs">
+          {{ videoStats.last_error }}
         </div>
       </div>
 

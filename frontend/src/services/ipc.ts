@@ -393,6 +393,19 @@ export async function pullLatestVideoFrame(): Promise<ArrayBuffer> {
   return invoke<ArrayBuffer>('pull_latest_video_frame')
 }
 
+export interface VideoStats {
+  chunks_rx: number
+  frames_completed: number
+  frames_lost: number
+  frames_decoded: number
+  last_error: string
+  last_res: string
+}
+
+export async function getVideoStats(): Promise<VideoStats> {
+  return invoke<VideoStats>('get_video_stats')
+}
+
 export async function setClipboardSyncEnabled(enabled: boolean): Promise<void> {
   return invoke<void>('set_clipboard_sync_enabled', { enabled })
 }
