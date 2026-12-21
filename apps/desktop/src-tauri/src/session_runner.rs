@@ -974,7 +974,7 @@ fn spawn_host_loops(
                                     if f.as_deref() == Some(session_id.as_str()) {
                                         *f = None;
                                     }
-                                }
+                                };
                             }
                             let _ = app_rx.emit(
                                 "session-status",
@@ -1180,7 +1180,7 @@ fn spawn_controller_loop(
                                     if f.as_deref() == Some(session_id.as_str()) {
                                         *f = None;
                                     }
-                                }
+                                };
                             }
                             let _ = app.emit(
                                 "session-status",
