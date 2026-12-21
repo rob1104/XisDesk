@@ -51,7 +51,19 @@ impl RelayClient {
         compact_ticket: &str,
         ack_timeout: Duration,
     ) -> Result<Self> {
-        let socket = bind_tuned_udp_socket(relay_addr)?;
+        let socket = match bind_tuned_udp_socket(relay_addr) {
+            Ok(sock) => sock,
+            Err(_) => {
+                let bind_addr = if relay_addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                UdpSocket::bind(bind_addr)
+                    .await
+                    .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?
+            }
+        };
 
         let mut packet = Vec::with_capacity(1 + compact_ticket.len());
         packet.push(PKT_REGISTER);
