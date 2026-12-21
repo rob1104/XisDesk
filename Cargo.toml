@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.8.5"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0 OR MIT"
@@ -39,6 +39,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+openh264 = "0.6"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

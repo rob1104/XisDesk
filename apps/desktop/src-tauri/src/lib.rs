@@ -690,6 +690,38 @@ async fn request_remote_monitors(state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn request_remote_keyframe(state: State<'_, AppState>) -> Result<(), String> {
+    let relay = {
+        let guard = state.active_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.relay.clone(),
+            None => return Err("no hay sesión remota activa".to_string()),
+        }
+    };
+    send_control_via_relay(&relay, &SessionControlCommand::RequestKeyframe).await
+}
+
+/// Devuelve el último frame `RGBA8` decodificado en binario crudo `[width:4 LE][height:4 LE][rgba...]`.
+/// Si no hay frame nuevo, devuelve un buffer vacío (0 bytes) sin bloquear el hilo de UI.
+#[tauri::command]
+async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    let frame_opt = {
+        let guard = state.active_session.lock().await;
+        guard
+            .as_ref()
+            .and_then(|session| session.latest_rgba.lock().ok().and_then(|mut g| g.take()))
+    };
+    let Some(frame) = frame_opt else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    let mut out = Vec::with_capacity(8 + frame.rgba.len());
+    out.extend_from_slice(&frame.width.to_le_bytes());
+    out.extend_from_slice(&frame.height.to_le_bytes());
+    out.extend_from_slice(&frame.rgba);
+    Ok(tauri::ipc::Response::new(out))
+}
+
+#[tauri::command]
 async fn set_clipboard_sync_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -870,6 +902,8 @@ pub fn run() {
             send_input_event,
             select_remote_monitor,
             request_remote_monitors,
+            request_remote_keyframe,
+            pull_latest_video_frame,
             set_stream_quality,
             set_clipboard_sync_enabled,
             send_clipboard_text,

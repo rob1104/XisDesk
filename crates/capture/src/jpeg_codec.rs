@@ -42,6 +42,8 @@ pub enum SessionControlCommand {
         fps: u8,
     },
     RequestMonitors,
+    /// Solicita al emisor un keyframe (IDR) inmediato (conexión inicial o pérdida de paquetes).
+    RequestKeyframe,
 }
 
 /// Hash rápido por muestreo para detectar frames idénticos y evitar recodificarlos.

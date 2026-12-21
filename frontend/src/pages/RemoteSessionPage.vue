@@ -12,6 +12,8 @@ import {
   listenRemoteClipboard,
   listenRemoteFrame,
   listenRemoteMonitors,
+  pullLatestVideoFrame,
+  requestRemoteKeyframe,
   requestRemoteMonitors,
   selectRemoteMonitor,
   sendChatMessage,
@@ -36,6 +38,8 @@ const store = useAppStore()
 
 const viewportEl = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
+const canvasEl = ref<HTMLCanvasElement | null>(null)
+const hasH264Frame = ref(false)
 const aspectMode = ref<'fit' | 'actual' | 'stretch' | 'ratio169'>('fit')
 const isFullscreen = ref(false)
 const toolbarExpanded = ref(true)
@@ -72,6 +76,9 @@ let lastMoveSent = 0
 let moveInFlight = false
 let pendingMove: { x: number; y: number } | null = null
 let lastThumbnailCaptured = 0
+let renderLoopActive = false
+let pullInFlight = false
+let rafId: number | null = null
 
 const monitorOptions = computed(() => {
   if (monitors.value.length === 0) {
@@ -223,6 +230,73 @@ async function handlePasteEvent(e: ClipboardEvent): Promise<void> {
   }
 }
 
+function captureCanvasThumbnail(sourceCanvas: HTMLCanvasElement): void {
+  const targetId = store.activeRemoteDeviceId
+  if (!targetId) return
+  const now = performance.now()
+  if (lastThumbnailCaptured > 0 && now - lastThumbnailCaptured < 8000) return
+  lastThumbnailCaptured = now
+  const thumbW = 320
+  const thumbH = Math.max(
+    1,
+    Math.round((sourceCanvas.height / Math.max(1, sourceCanvas.width)) * thumbW),
+  )
+  const thumb = document.createElement('canvas')
+  thumb.width = thumbW
+  thumb.height = thumbH
+  const ctx = thumb.getContext('2d')
+  if (!ctx) return
+  ctx.drawImage(sourceCanvas, 0, 0, thumbW, thumbH)
+  try {
+    store.updateRecentThumbnail(targetId, thumb.toDataURL('image/jpeg', 0.65))
+  } catch {
+    // ignorar si el canvas falla
+  }
+}
+
+function startVideoRenderLoop(): void {
+  if (renderLoopActive) return
+  renderLoopActive = true
+  const tick = () => {
+    if (!renderLoopActive) return
+    if (!pullInFlight) {
+      pullInFlight = true
+      void pullLatestVideoFrame()
+        .then((buf) => {
+          if (!buf || buf.byteLength < 8) return
+          const view = new DataView(buf)
+          const w = view.getUint32(0, true)
+          const h = view.getUint32(4, true)
+          const expected = 8 + w * h * 4
+          if (w === 0 || h === 0 || buf.byteLength < expected) return
+
+          hasH264Frame.value = true
+          remoteWidth.value = w
+          remoteHeight.value = h
+          frameCount.value += 1
+
+          const canvas = canvasEl.value
+          if (!canvas) return
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w
+            canvas.height = h
+          }
+          const ctx = canvas.getContext('2d')
+          if (!ctx) return
+          const rgba = new Uint8ClampedArray(buf, 8, w * h * 4)
+          ctx.putImageData(new ImageData(rgba, w, h), 0, 0)
+          captureCanvasThumbnail(canvas)
+        })
+        .catch(() => {})
+        .finally(() => {
+          pullInFlight = false
+        })
+    }
+    rafId = window.requestAnimationFrame(tick)
+  }
+  rafId = window.requestAnimationFrame(tick)
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('paste', handlePasteEvent)
@@ -267,6 +341,8 @@ onMounted(async () => {
 
   unlisteners.push(
     await listenRemoteFrame((payload) => {
+      // Respaldo para hosts antiguos en JPEG.
+      if (hasH264Frame.value) return
       const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
       remoteWidth.value = payload.width
       remoteHeight.value = payload.height
@@ -310,10 +386,17 @@ onMounted(async () => {
     }),
   )
 
+  startVideoRenderLoop()
   void requestRemoteMonitors().catch(() => {})
+  void requestRemoteKeyframe().catch(() => {})
 })
 
 onBeforeUnmount(() => {
+  renderLoopActive = false
+  if (rafId !== null) {
+    window.cancelAnimationFrame(rafId)
+    rafId = null
+  }
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('paste', handlePasteEvent)
   document.removeEventListener('fullscreenchange', onBrowserFullscreenChange)
@@ -426,8 +509,9 @@ function mapMouseButton(btn: number): MouseButton | null {
 }
 
 function mapCoords(e: MouseEvent): { x: number; y: number } | null {
-  if (!imgEl.value || remoteWidth.value === 0 || remoteHeight.value === 0) return null
-  const rect = imgEl.value.getBoundingClientRect()
+  const target = hasH264Frame.value ? canvasEl.value : imgEl.value
+  if (!target || remoteWidth.value === 0 || remoteHeight.value === 0) return null
+  const rect = target.getBoundingClientRect()
   if (rect.width === 0 || rect.height === 0) return null
   const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
   const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
@@ -764,8 +848,18 @@ function isMyMessage(msg: ChatMessage): boolean {
       :class="{ 'remote-canvas--scroll': aspectMode === 'actual' }"
       @contextmenu.prevent
     >
+      <canvas
+        v-show="hasH264Frame"
+        ref="canvasEl"
+        :class="imageClass"
+        @mousemove="handleMouseMove"
+        @mousedown="handleMouseButton($event, true)"
+        @mouseup="handleMouseButton($event, false)"
+        @wheel.prevent="handleWheel"
+      />
+
       <img
-        v-if="frameDataUrl"
+        v-if="!hasH264Frame && frameDataUrl"
         ref="imgEl"
         :src="frameDataUrl"
         alt="Escritorio remoto"
@@ -777,7 +871,10 @@ function isMyMessage(msg: ChatMessage): boolean {
         @wheel.prevent="handleWheel"
       />
 
-      <div v-else class="column items-center justify-center full-height q-pa-xl text-center">
+      <div
+        v-else-if="!hasH264Frame"
+        class="column items-center justify-center full-height q-pa-xl text-center"
+      >
         <q-icon name="desktop_windows" size="56px" color="grey-7" class="q-mb-sm" />
         <div class="text-h6 text-grey-3">Esperando transmisión de pantalla</div>
         <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 520px">

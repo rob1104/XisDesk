@@ -385,6 +385,14 @@ export async function requestRemoteMonitors(): Promise<void> {
   return invoke<void>('request_remote_monitors')
 }
 
+export async function requestRemoteKeyframe(): Promise<void> {
+  return invoke<void>('request_remote_keyframe')
+}
+
+export async function pullLatestVideoFrame(): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>('pull_latest_video_frame')
+}
+
 export async function setClipboardSyncEnabled(enabled: boolean): Promise<void> {
   return invoke<void>('set_clipboard_sync_enabled', { enabled })
 }

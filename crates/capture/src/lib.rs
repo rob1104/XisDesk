@@ -1,8 +1,14 @@
 //! Abstracciones multiplataforma de captura de pantalla, codificación de video
 //! y control adaptativo de calidad/bitrate para XisDesk.
 
+pub mod codec;
 pub mod jpeg_codec;
 
+pub use codec::{
+    raw_to_i420, split_encoded_video_into_chunks, EncodedFrameReassembler, EncodedVideoPacket,
+    OpenH264Decoder, OpenH264Encoder, ReassembleResult, CODEC_TYPE_H264, ENCODED_CHUNK_HEADER_LEN,
+    ENCODED_FLAG_KEYFRAME, ENCODED_VIDEO_CHUNK_SIZE, RELAY_MSG_VIDEO_ENCODED_CHUNK,
+};
 pub use jpeg_codec::{
     encode_raw_frame_hq_jpeg, encode_raw_frame_to_jpeg, fast_frame_hash, pack_relay_video_packet,
     split_video_into_chunks, unpack_relay_video_packet, SessionControlCommand,

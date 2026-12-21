@@ -19,11 +19,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
+use xisdesk_capture::codec::H264EncoderSettings;
 use xisdesk_capture::{
-    encode_raw_frame_hq_jpeg, fast_frame_hash, split_video_into_chunks, unpack_relay_video_packet,
-    CaptureBackend, MonitorInfo, SessionControlCommand, VideoFrameReassembler, RELAY_MSG_CHAT,
-    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
-    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    fast_frame_hash, split_encoded_video_into_chunks, unpack_relay_video_packet, CaptureBackend,
+    EncodedFrameReassembler, EncodedVideoPacket, MonitorInfo, OpenH264Decoder, OpenH264Encoder,
+    SessionControlCommand, CODEC_TYPE_H264, RELAY_MSG_CHAT, RELAY_MSG_CLIPBOARD_TEXT,
+    RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
+    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_ENCODED_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -35,8 +37,17 @@ use xisdesk_security::sha256_hex;
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 0; // 0 = resolución nativa completa
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_FPS: u8 = 30;
+const KEYFRAME_INTERVAL: Duration = Duration::from_millis(2_500);
 const UDP_FILE_CHUNK_SIZE: usize = 48_000; // Binario crudo sin expansión JSON
 const FILE_BIN_HEADER_LEN: usize = 25; // [tag:1][transfer_id:16][offset:8]
+
+/// Último frame `RGBA8` decodificado en el cliente (listo para enviarse en binario al `<canvas>`).
+#[derive(Debug, Clone)]
+pub struct LatestRgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteFrameEvent {
@@ -78,6 +89,24 @@ struct HostStreamSettings {
     fps: u8,
 }
 
+impl HostStreamSettings {
+    fn to_h264(&self) -> H264EncoderSettings {
+        // Mapear calidad (35..=92) a bitrate adaptativo (1.2 Mbps .. 10 Mbps) para contenido de escritorio.
+        let bitrate_kbps = match (self.max_width, self.jpeg_quality) {
+            (0, _) => 8_000,
+            (w, _) if w >= 1920 => 5_500,
+            (w, _) if w >= 1440 => 3_500,
+            (_, q) if q >= 75 => 2_500,
+            _ => 1_500,
+        };
+        H264EncoderSettings {
+            max_width: self.max_width,
+            bitrate_kbps,
+            fps: self.fps.clamp(5, 60),
+        }
+    }
+}
+
 impl Default for HostStreamSettings {
     fn default() -> Self {
         Self {
@@ -100,6 +129,7 @@ pub struct ActiveSession {
     pub relay: Arc<RelayClient>,
     pub role: PeerRole,
     pub clipboard_enabled: Arc<AtomicBool>,
+    pub latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
 }
 
 impl ActiveSession {
@@ -421,6 +451,7 @@ pub async fn start_relay_session(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let clipboard_enabled = Arc::new(AtomicBool::new(true));
     let last_clip_hash = Arc::new(Mutex::new(String::new()));
+    let latest_rgba = Arc::new(Mutex::new(None));
 
     let _ = app.emit(
         "session-status",
@@ -456,6 +487,7 @@ pub async fn start_relay_session(
                 stop_flag.clone(),
                 clipboard_enabled.clone(),
                 last_clip_hash,
+                latest_rgba.clone(),
             );
         }
     }
@@ -465,6 +497,7 @@ pub async fn start_relay_session(
         relay,
         role,
         clipboard_enabled,
+        latest_rgba,
     })
 }
 
@@ -491,6 +524,7 @@ fn spawn_host_loops(
 ) {
     let settings = Arc::new(Mutex::new(HostStreamSettings::default()));
     let monitors_cache = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
+    let keyframe_requested = Arc::new(AtomicBool::new(true));
 
     // Enviar lista inicial de monitores al controlador.
     let relay_mon = relay.clone();
@@ -502,60 +536,76 @@ fn spawn_host_loops(
         }
     });
 
-    // Tarea de captura y envío de frames JPEG en chunks de 48 KB fuera del runtime async.
+    // Tarea de captura y codificación H.264 (OpenH264 ScreenContentRealTime) fuera del runtime async.
+    // El canal de ratón y teclado corre en una tarea independiente para nunca bloquearse detrás del video.
     let relay_tx = relay.clone();
     let stop_tx = stop_flag.clone();
     let app_tx = app.clone();
     let settings_tx = settings.clone();
+    let kf_tx = keyframe_requested.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
+        let mut encoder = OpenH264Encoder::new(HostStreamSettings::default().to_h264());
         let mut frame_id: u32 = 0;
         let mut last_hash: u64 = 0;
-        let mut last_sent = std::time::Instant::now() - Duration::from_secs(5);
+        let mut last_keyframe = std::time::Instant::now() - Duration::from_secs(10);
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
             let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
             let prev_hash = last_hash;
-            let force_keyframe = last_sent.elapsed() >= Duration::from_millis(900);
+            let periodic_idr = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
+            let want_idr = kf_tx.swap(false, Ordering::SeqCst) || periodic_idr;
 
             let work = tokio::task::spawn_blocking(move || {
+                encoder.update_settings(current.to_h264());
                 let _ = capture.select_monitor(current.selected_monitor);
                 let res = capture.capture_frame().map(|raw| {
                     let hash = fast_frame_hash(&raw);
-                    if !force_keyframe && hash == prev_hash {
+                    if !want_idr && hash == prev_hash {
                         return Ok(None);
                     }
-                    let orig_w = raw.width;
-                    let orig_h = raw.height;
-                    encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality)
-                        .map(|jpeg| Some((orig_w, orig_h, hash, jpeg)))
+                    encoder
+                        .encode_frame(&raw, want_idr)
+                        .map(|encoded| Some((hash, encoded)))
                 });
-                (capture, res)
+                (capture, encoder, res)
             })
             .await;
 
-            let Ok((cap_back, frame_res)) = work else {
+            let Ok((cap_back, enc_back, frame_res)) = work else {
                 break;
             };
             capture = cap_back;
+            encoder = enc_back;
 
             match frame_res {
-                Ok(Ok(Some((orig_w, orig_h, hash, jpeg)))) => {
+                Ok(Ok(Some((hash, encoded)))) => {
                     last_hash = hash;
-                    last_sent = std::time::Instant::now();
+                    if encoded.header.keyframe {
+                        last_keyframe = std::time::Instant::now();
+                    }
                     frame_id = frame_id.wrapping_add(1);
-                    let chunks = split_video_into_chunks(frame_id, orig_w, orig_h, &jpeg);
+                    let video_pkt = EncodedVideoPacket {
+                        frame_id,
+                        codec_type: CODEC_TYPE_H264,
+                        is_keyframe: encoded.header.keyframe,
+                        width: encoded.header.width,
+                        height: encoded.header.height,
+                        timestamp_ms: encoded.header.timestamp_us / 1_000,
+                        payload: encoded.data,
+                    };
+                    let chunks = split_encoded_video_into_chunks(&video_pkt);
                     for chunk in &chunks {
                         if let Err(err) = relay_tx.send_opaque(chunk).await {
-                            tracing::warn!(error = %err, "error al enviar chunk de video por relay");
+                            tracing::warn!(error = %err, "error al enviar chunk H.264 por relay");
                             break;
                         }
                     }
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "error al codificar frame JPEG");
+                    tracing::warn!(error = %err, "error al codificar frame H.264");
                 }
                 Err(err) => {
                     let _ = app_tx.emit(
@@ -572,7 +622,7 @@ fn spawn_host_loops(
             }
 
             let target_interval =
-                Duration::from_millis((1000u64 / u64::from(current.fps.clamp(1, 30))).max(16));
+                Duration::from_millis((1000u64 / u64::from(current.fps.clamp(5, 60))).max(16));
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
@@ -580,7 +630,7 @@ fn spawn_host_loops(
         }
     });
 
-    // Tarea de recepción: entrada (`SendInput`), control de calidad/monitor, portapapeles, chat y archivos.
+    // Tarea de recepción independiente: entrada (`SendInput`), control de calidad/monitor/IDR, portapapeles, chat y archivos.
     let stop_rx = stop_flag;
     let app_rx = app;
     let relay_rx = relay;
@@ -598,7 +648,6 @@ fn spawn_host_loops(
                             if let Ok(mut event) =
                                 serde_json::from_slice::<InputEvent>(&packet[1..])
                             {
-                                // Traducir coordenadas locales del monitor seleccionado al escritorio virtual.
                                 if let InputEvent::MouseMove {
                                     ref mut x,
                                     ref mut y,
@@ -626,6 +675,7 @@ fn spawn_host_loops(
                                         if let Ok(mut g) = settings.lock() {
                                             g.selected_monitor = monitor_id;
                                         }
+                                        keyframe_requested.store(true, Ordering::SeqCst);
                                     }
                                     SessionControlCommand::SetQuality {
                                         max_width,
@@ -635,14 +685,19 @@ fn spawn_host_loops(
                                         if let Ok(mut g) = settings.lock() {
                                             g.max_width = max_width.clamp(0, 3840);
                                             g.jpeg_quality = jpeg_quality.clamp(35, 92);
-                                            g.fps = fps.clamp(1, 30);
+                                            g.fps = fps.clamp(5, 60);
                                         }
+                                        keyframe_requested.store(true, Ordering::SeqCst);
                                     }
                                     SessionControlCommand::RequestMonitors => {
                                         let list = send_monitor_list(&relay_rx).await;
                                         if let Ok(mut g) = monitors_cache.lock() {
                                             *g = list;
                                         }
+                                        keyframe_requested.store(true, Ordering::SeqCst);
+                                    }
+                                    SessionControlCommand::RequestKeyframe => {
+                                        keyframe_requested.store(true, Ordering::SeqCst);
                                     }
                                 }
                             }
@@ -692,15 +747,25 @@ fn spawn_controller_loop(
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_clip_hash: Arc<Mutex<String>>,
+    latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
 ) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
-        let mut reassembler = VideoFrameReassembler::new();
+        let mut reassembler = EncodedFrameReassembler::new();
+        let mut decoder_opt = OpenH264Decoder::new().ok();
+        let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
+
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
             &SessionControlCommand::RequestMonitors,
         ) {
             let _ = relay.send_opaque(&req).await;
+        }
+        if let Ok(kf) = encode_tagged_json(
+            RELAY_MSG_SESSION_CONTROL,
+            &SessionControlCommand::RequestKeyframe,
+        ) {
+            let _ = relay.send_opaque(&kf).await;
         }
 
         while !stop_flag.load(Ordering::SeqCst) {
@@ -710,19 +775,45 @@ fn spawn_controller_loop(
                         continue;
                     }
                     match packet[0] {
-                        RELAY_MSG_VIDEO_CHUNK => {
-                            if let Some((width, height, jpeg_bytes)) =
-                                reassembler.push_chunk(&packet)
+                        RELAY_MSG_VIDEO_ENCODED_CHUNK => {
+                            let res = reassembler.push_chunk(&packet);
+                            if res.packet_loss_detected
+                                && last_kf_req.elapsed() >= Duration::from_millis(500)
                             {
-                                let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
-                                let _ = app.emit(
-                                    "remote-frame",
-                                    RemoteFrameEvent {
-                                        jpeg_base64,
-                                        width,
-                                        height,
-                                    },
-                                );
+                                last_kf_req = std::time::Instant::now();
+                                if let Ok(kf) = encode_tagged_json(
+                                    RELAY_MSG_SESSION_CONTROL,
+                                    &SessionControlCommand::RequestKeyframe,
+                                ) {
+                                    let _ = relay.send_opaque(&kf).await;
+                                }
+                            }
+                            if let Some(encoded_pkt) = res.completed {
+                                if let Some(mut decoder) = decoder_opt.take() {
+                                    let is_kf = encoded_pkt.is_keyframe;
+                                    let ts_us = encoded_pkt.timestamp_ms * 1_000;
+                                    let payload = encoded_pkt.payload;
+                                    let decoded_res = tokio::task::spawn_blocking(move || {
+                                        let out = decoder.decode_to_rgba(&payload, is_kf, ts_us);
+                                        (decoder, out)
+                                    })
+                                    .await;
+
+                                    if let Ok((dec_back, out)) = decoded_res {
+                                        decoder_opt = Some(dec_back);
+                                        if let Ok(Some(rgba_frame)) = out {
+                                            if let Ok(mut g) = latest_rgba.lock() {
+                                                *g = Some(LatestRgbaFrame {
+                                                    width: rgba_frame.width,
+                                                    height: rgba_frame.height,
+                                                    rgba: rgba_frame.data,
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        decoder_opt = OpenH264Decoder::new().ok();
+                                    }
+                                }
                             }
                         }
                         RELAY_MSG_VIDEO_JPEG => {
