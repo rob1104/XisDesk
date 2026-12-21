@@ -109,8 +109,25 @@ export const useAppStore = defineStore('app', () => {
     return `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6, 9)}`
   })
 
-  const identityUrl = computed(() => `http://${serverHost.value.trim()}:8443`)
-  const signalingUrl = computed(() => `ws://${serverHost.value.trim()}:8444/ws`)
+  const isLocalHost = computed(() => {
+    const h = serverHost.value.trim().toLowerCase()
+    return (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h.startsWith('192.168.') ||
+      h.startsWith('10.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+    )
+  })
+
+  const identityUrl = computed(() => {
+    const h = serverHost.value.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+    return isLocalHost.value ? `http://${h}:8443` : `https://${h}`
+  })
+  const signalingUrl = computed(() => {
+    const h = serverHost.value.trim().replace(/^(https?|wss?):\/\//i, '').replace(/\/+$/, '')
+    return isLocalHost.value ? `ws://${h}:8444/ws` : `wss://${h}/ws`
+  })
 
   const availableGroups = computed(() => {
     const set = new Set<string>()

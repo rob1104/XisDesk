@@ -76,5 +76,5 @@ Write-Host "  Actualizacion XisDesk v$Version publicada correctamente"
 Write-Host "==========================================================" -ForegroundColor Green
 Write-Host "  Portable  : $HashPortable"
 Write-Host "  Instalador: $HashSetup"
-Write-Host "  Endpoint  : http://xis.myftp.biz:8443/v1/updates/latest"
+Write-Host "  Endpoint  : https://xis.myftp.biz/v1/updates/latest"
 Write-Host "==========================================================" -ForegroundColor Green
