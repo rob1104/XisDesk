@@ -910,7 +910,7 @@ async fn install_from_server(
         &app,
         &url,
         &installer_url,
-        manifest.installer_sha256.as_deref(),
+        manifest.sha256_installer.as_deref(),
         &manifest.version,
         false,
     )
