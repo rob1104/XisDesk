@@ -447,7 +447,7 @@ async function handleHostDisconnect(): Promise<void> {
           v-model="remoteId"
           type="text"
           class="full-width address-input mono-id"
-          placeholder="Introduce el ID remoto (9 dígitos)..."
+          placeholder="Escribe el ID remoto del equipo a conectar (9 dígitos)..."
           @focus="
             () => {
               showSuggestions = true
