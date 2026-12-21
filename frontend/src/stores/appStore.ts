@@ -74,7 +74,12 @@ export const useAppStore = defineStore('app', () => {
   const config = ref<AppConfig | null>(null)
   const runtimeAvailable = ref(isTauriRuntime())
   const initError = ref<string | null>(null)
-  const themeMode = ref<ThemeMode>(DEFAULT_BRAND.default_theme)
+  const savedTheme = localStorage.getItem('xisdesk_theme_mode') as ThemeMode | null
+  const themeMode = ref<ThemeMode>(
+    savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system'
+      ? savedTheme
+      : DEFAULT_BRAND.default_theme,
+  )
 
   const serverHost = ref<string>(localStorage.getItem(LS_SERVER_HOST) ?? 'xis.myftp.biz')
   const onlineConnected = ref(false)
@@ -153,6 +158,11 @@ export const useAppStore = defineStore('app', () => {
 
   function setTheme(mode: ThemeMode): void {
     themeMode.value = mode
+    try {
+      localStorage.setItem('xisdesk_theme_mode', mode)
+    } catch {
+      // ignorar cuota
+    }
     if (mode === 'system') {
       Dark.set('auto')
     } else {
@@ -324,7 +334,9 @@ export const useAppStore = defineStore('app', () => {
       isPortable.value = installSt.is_portable
       minimizeToTray.value = installSt.minimize_to_tray
       applyBrandCssVariables(loadedBrand)
-      setTheme(loadedBrand.default_theme)
+      if (!localStorage.getItem('xisdesk_theme_mode')) {
+        setTheme(loadedBrand.default_theme)
+      }
       await refreshUnattendedStatus()
 
       // Conectar automáticamente al servidor al iniciar; solo abrir el diálogo si falla.

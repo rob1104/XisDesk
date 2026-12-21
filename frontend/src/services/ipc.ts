@@ -467,6 +467,14 @@ export async function setMinimizeToTray(enabled: boolean): Promise<void> {
   return invoke<void>('set_minimize_to_tray', { enabled })
 }
 
+export async function loadUserPreferences(): Promise<string | null> {
+  return invoke<string | null>('load_user_preferences')
+}
+
+export async function saveUserPreferences(json: string): Promise<void> {
+  return invoke<void>('save_user_preferences', { json })
+}
+
 export async function installFromServer(identityUrl?: string): Promise<void> {
   return invoke<void>('install_from_server', { identityUrl: identityUrl ?? null })
 }

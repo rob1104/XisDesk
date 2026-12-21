@@ -1,6 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
-import { getDefaultPaths, isTauriRuntime, type DefaultPaths } from '../services/ipc'
+import {
+  getDefaultPaths,
+  isTauriRuntime,
+  loadUserPreferences,
+  saveUserPreferences,
+  type DefaultPaths,
+} from '../services/ipc'
 
 export type QualityPreset = 'quality' | 'balanced' | 'speed'
 export type RemoteCursorMode = 'disabled' | 'show' | 'auto'
@@ -119,14 +125,73 @@ export const usePreferencesStore = defineStore('preferences', () => {
     chat_dir: 'AppData\\XisDesk\\chat',
   })
 
+  let hydrating = false
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+
+  function persistToDiskNow(): void {
+    if (!isTauriRuntime()) return
+    const payload = JSON.stringify({ prefs: prefs.value, perHost: perHost.value }, null, 2)
+    void saveUserPreferences(payload).catch(() => {
+      // ignorar si aún no está listo el runtime
+    })
+  }
+
+  function schedulePersistToDisk(): void {
+    if (!isTauriRuntime() || hydrating) return
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      persistToDiskNow()
+    }, 150)
+  }
+
+  async function hydrateFromDisk(): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      const raw = await loadUserPreferences()
+      if (!raw) {
+        // Primera vez tras la actualización: migrar lo que exista en localStorage a disco.
+        persistToDiskNow()
+        return
+      }
+      const parsed = JSON.parse(raw) as {
+        prefs?: Partial<UserPreferences>
+        perHost?: Record<string, PerHostDisplayPrefs>
+      }
+      hydrating = true
+      if (parsed.prefs && typeof parsed.prefs === 'object') {
+        prefs.value = { ...DEFAULT_PREFERENCES, ...parsed.prefs }
+        try {
+          localStorage.setItem(LS_PREFS_KEY, JSON.stringify(prefs.value))
+        } catch {
+          // ignorar cuota
+        }
+      }
+      if (parsed.perHost && typeof parsed.perHost === 'object') {
+        perHost.value = parsed.perHost
+        try {
+          localStorage.setItem(LS_PER_HOST_KEY, JSON.stringify(perHost.value))
+        } catch {
+          // ignorar cuota
+        }
+      }
+    } catch {
+      // mantener estado local
+    } finally {
+      hydrating = false
+    }
+  }
+
   watch(
     prefs,
     (val) => {
+      if (hydrating) return
       try {
         localStorage.setItem(LS_PREFS_KEY, JSON.stringify(val))
       } catch {
         // ignorar cuota
       }
+      schedulePersistToDisk()
     },
     { deep: true },
   )
@@ -134,14 +199,18 @@ export const usePreferencesStore = defineStore('preferences', () => {
   watch(
     perHost,
     (val) => {
+      if (hydrating) return
       try {
         localStorage.setItem(LS_PER_HOST_KEY, JSON.stringify(val))
       } catch {
         // ignorar cuota
       }
+      schedulePersistToDisk()
     },
     { deep: true },
   )
+
+  void hydrateFromDisk()
 
   async function loadDefaultPaths(): Promise<void> {
     if (!isTauriRuntime()) return

@@ -87,6 +87,43 @@ impl StoredUnattendedAuth {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAppSettings {
+    #[serde(default = "default_true")]
+    minimize_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StoredAppSettings {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+        }
+    }
+}
+
+impl StoredAppSettings {
+    fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct UnattendedSecurityStatus {
     password_configured: bool,
@@ -100,6 +137,8 @@ pub struct AppState {
     pub keypair: DeviceKeypair,
     pub unattended_auth: Mutex<StoredUnattendedAuth>,
     pub unattended_auth_path: PathBuf,
+    pub settings_path: PathBuf,
+    pub preferences_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
     pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
     pub focused_session_id: Mutex<Option<String>>,
@@ -1056,8 +1095,27 @@ fn get_install_status(state: State<'_, AppState>) -> InstallStatus {
 }
 
 #[tauri::command]
-fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) {
+fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    let settings = StoredAppSettings {
+        minimize_to_tray: enabled,
+    };
+    settings.save(&state.settings_path)
+}
+
+#[tauri::command]
+fn load_user_preferences(state: State<'_, AppState>) -> Option<String> {
+    std::fs::read_to_string(&state.preferences_path).ok()
+}
+
+#[tauri::command]
+fn save_user_preferences(state: State<'_, AppState>, json: String) -> Result<(), String> {
+    if let Some(parent) = state.preferences_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(&state.preferences_path, json).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1149,7 +1207,10 @@ pub fn run() {
                 .map_err(|err| format!("error al inicializar clave del dispositivo: {err}"))?;
             let auth_path = config_file(app.handle(), "unattended_auth.json")?;
             let unattended_auth = StoredUnattendedAuth::load(&auth_path);
-            let minimize_to_tray = Arc::new(AtomicBool::new(true));
+            let settings_path = config_file(app.handle(), "app_settings.json")?;
+            let stored_settings = StoredAppSettings::load(&settings_path);
+            let preferences_path = config_file(app.handle(), "user_preferences.json")?;
+            let minimize_to_tray = Arc::new(AtomicBool::new(stored_settings.minimize_to_tray));
 
             tracing::info!(
                 product = %brand.product_name,
@@ -1206,6 +1267,8 @@ pub fn run() {
                 keypair,
                 unattended_auth: Mutex::new(unattended_auth),
                 unattended_auth_path: auth_path,
+                settings_path,
+                preferences_path,
                 signaling_tx: AsyncMutex::new(None),
                 sessions: AsyncMutex::new(HashMap::new()),
                 focused_session_id: Mutex::new(None),
@@ -1258,6 +1321,8 @@ pub fn run() {
             move_window_next_monitor,
             get_install_status,
             set_minimize_to_tray,
+            load_user_preferences,
+            save_user_preferences,
             install_from_server,
             check_for_update,
             install_update,
