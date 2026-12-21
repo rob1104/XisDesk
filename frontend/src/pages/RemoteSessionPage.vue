@@ -331,44 +331,53 @@ onMounted(async () => {
 
   if (!store.runtimeAvailable) return
 
-  // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent.
-  unlisteners.push(
-    await getCurrentWindow().onDragDropEvent(async (event) => {
-      if (event.payload.type === 'enter' || event.payload.type === 'over') {
-        isDraggingFile.value = true
-      } else if (event.payload.type === 'leave') {
-        isDraggingFile.value = false
-      } else if (event.payload.type === 'drop') {
-        isDraggingFile.value = false
-        const paths = event.payload.paths
-        if (!paths || paths.length === 0) return
-        sendingDropped.value = true
-        try {
-          for (const p of paths) {
-            await sendFileOverSession(p)
+  // Arrancar el bucle de video de inmediato antes de cualquier await de listeners secundarios.
+  startVideoRenderLoop()
+  void requestRemoteMonitors().catch(() => {})
+  void requestRemoteKeyframe().catch(() => {})
+
+  // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent sin bloquear si falla.
+  try {
+    unlisteners.push(
+      await getCurrentWindow().onDragDropEvent(async (event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          isDraggingFile.value = true
+        } else if (event.payload.type === 'leave') {
+          isDraggingFile.value = false
+        } else if (event.payload.type === 'drop') {
+          isDraggingFile.value = false
+          const paths = event.payload.paths
+          if (!paths || paths.length === 0) return
+          sendingDropped.value = true
+          try {
+            for (const p of paths) {
+              await sendFileOverSession(p)
+            }
+            $q.notify({
+              type: 'positive',
+              message:
+                paths.length === 1
+                  ? 'Archivo enviado a Escritorio.'
+                  : `${paths.length} archivos enviados a Escritorio.`,
+            })
+          } catch (err) {
+            $q.notify({
+              type: 'negative',
+              message: err instanceof Error ? err.message : String(err),
+            })
+          } finally {
+            sendingDropped.value = false
           }
-          $q.notify({
-            type: 'positive',
-            message:
-              paths.length === 1
-                ? 'Archivo enviado a Escritorio.'
-                : `${paths.length} archivos enviados a Escritorio.`,
-          })
-        } catch (err) {
-          $q.notify({
-            type: 'negative',
-            message: err instanceof Error ? err.message : String(err),
-          })
-        } finally {
-          sendingDropped.value = false
         }
-      }
-    }),
-  )
+      }),
+    )
+  } catch (err) {
+    console.warn('No se pudo registrar onDragDropEvent:', err)
+  }
 
   unlisteners.push(
     await listenRemoteFrame((payload) => {
-      // Respaldo para hosts antiguos en JPEG.
+      // Respaldo para hosts antiguos o fallback automático en JPEG HD.
       if (hasH264Frame.value) return
       const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
       remoteWidth.value = payload.width
@@ -412,10 +421,6 @@ onMounted(async () => {
       }
     }),
   )
-
-  startVideoRenderLoop()
-  void requestRemoteMonitors().catch(() => {})
-  void requestRemoteKeyframe().catch(() => {})
 })
 
 onBeforeUnmount(() => {

@@ -16,8 +16,8 @@ pub const RELAY_MSG_VIDEO_ENCODED_CHUNK: u8 = 0x19;
 pub const CODEC_TYPE_H264: u8 = 1;
 /// Bandera en `flags` que indica frame clave (IDR / I-frame).
 pub const ENCODED_FLAG_KEYFRAME: u8 = 0x01;
-/// Tamaño de fragmento UDP seguro bajo MTU 1500 (cero fragmentación IP en routers/NAT/Internet).
-pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 1_200;
+/// Tamaño de fragmento UDP óptimo bajo MTU 1500 (`1380 + 23 hdr + 17 relay + 28 IP/UDP = 1448 B <= 1500`).
+pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 1_380;
 /// Encabezado binario compacto:
 /// `[tag:1][frame_id:4][chunk_idx:2][total_chunks:2][codec_type:1][flags:1][width:2][height:2][timestamp_ms:8]` = 23 bytes.
 pub const ENCODED_CHUNK_HEADER_LEN: usize = 23;
@@ -91,11 +91,12 @@ struct InFlightFrame {
 }
 
 /// Reensambla fragmentos `RELAY_MSG_VIDEO_ENCODED_CHUNK` permitiendo varios frames en vuelo
-/// para que un paquete del siguiente P-frame NO descarte un IDR que aún está llegando.
+/// y protegiendo siempre los IDR en curso frente a P-frames pequeños que lleguen antes.
 #[derive(Debug, Default)]
 pub struct EncodedFrameReassembler {
     inflight: HashMap<u32, InFlightFrame>,
     last_completed_id: Option<u32>,
+    last_completed_keyframe_id: Option<u32>,
 }
 
 impl EncodedFrameReassembler {
@@ -128,8 +129,15 @@ impl EncodedFrameReassembler {
             return empty;
         }
 
-        // Ignorar fragmentos viejos de frames ya completados.
-        if let Some(last_id) = self.last_completed_id {
+        // Ignorar fragmentos de frames ya superados, pero NUNCA rechazar un IDR en vuelo
+        // solo porque un P-frame posterior (más pequeño) se completó antes.
+        if is_keyframe {
+            if let Some(last_kf) = self.last_completed_keyframe_id {
+                if frame_id <= last_kf && last_kf.wrapping_sub(frame_id) < 10_000 {
+                    return empty;
+                }
+            }
+        } else if let Some(last_id) = self.last_completed_id {
             if frame_id <= last_id && last_id.wrapping_sub(frame_id) < 10_000 {
                 return empty;
             }
@@ -190,12 +198,20 @@ impl EncodedFrameReassembler {
                     payload.extend_from_slice(&part);
                 }
                 self.last_completed_id = Some(frame_id);
-                // Limpiar frames más viejos que el completado.
+                if done.is_keyframe {
+                    self.last_completed_keyframe_id = Some(frame_id);
+                }
+                // Limpiar frames anteriores al completado, pero si este es un P-frame
+                // conservar cualquier keyframe (IDR) anterior que siga completándose.
                 let old_ids: Vec<u32> = self
                     .inflight
-                    .keys()
-                    .copied()
-                    .filter(|&id| id < frame_id && frame_id.wrapping_sub(id) < 10_000)
+                    .iter()
+                    .filter(|(&id, f)| {
+                        id < frame_id
+                            && frame_id.wrapping_sub(id) < 10_000
+                            && (done.is_keyframe || !f.is_keyframe)
+                    })
+                    .map(|(&id, _)| id)
                     .collect();
                 for oid in old_ids {
                     self.inflight.remove(&oid);
@@ -334,5 +350,46 @@ mod tests {
         let p_done = reassembler.push_chunk(&p_chunks[1]);
         assert!(!p_done.packet_loss_detected);
         assert_eq!(p_done.completed, Some(pframe));
+    }
+
+    #[test]
+    fn pframe_completing_early_does_not_abort_inflight_idr() {
+        let idr = EncodedVideoPacket {
+            frame_id: 1,
+            codec_type: CODEC_TYPE_H264,
+            is_keyframe: true,
+            width: 1920,
+            height: 1080,
+            timestamp_ms: 100,
+            payload: vec![0xAA; ENCODED_VIDEO_CHUNK_SIZE * 3 + 40],
+        };
+        let pframe = EncodedVideoPacket {
+            frame_id: 2,
+            codec_type: CODEC_TYPE_H264,
+            is_keyframe: false,
+            width: 1920,
+            height: 1080,
+            timestamp_ms: 133,
+            payload: vec![0xBB; 300],
+        };
+
+        let idr_chunks = split_encoded_video_into_chunks(&idr);
+        let p_chunks = split_encoded_video_into_chunks(&pframe);
+        assert_eq!(idr_chunks.len(), 4);
+        assert_eq!(p_chunks.len(), 1);
+
+        let mut reassembler = EncodedFrameReassembler::new();
+        assert!(reassembler.push_chunk(&idr_chunks[0]).completed.is_none());
+        assert!(reassembler.push_chunk(&idr_chunks[1]).completed.is_none());
+
+        // El P-frame pequeño se completa ANTES que el IDR grande.
+        let p_done = reassembler.push_chunk(&p_chunks[0]);
+        assert!(!p_done.packet_loss_detected);
+        assert_eq!(p_done.completed, Some(pframe));
+
+        // Los últimos chunks del IDR llegan después y DEBEN completar el IDR intacto.
+        assert!(reassembler.push_chunk(&idr_chunks[2]).completed.is_none());
+        let idr_done = reassembler.push_chunk(&idr_chunks[3]);
+        assert_eq!(idr_done.completed, Some(idr));
     }
 }

@@ -44,6 +44,10 @@ pub enum SessionControlCommand {
     RequestMonitors,
     /// Solicita al emisor un keyframe (IDR) inmediato (conexión inicial o pérdida de paquetes).
     RequestKeyframe,
+    /// Permite alternar el códec activo (`"h264"` o `"jpeg"`) para respaldo automático en redes con alta pérdida.
+    SetVideoCodec {
+        codec: String,
+    },
 }
 
 /// Hash rápido por muestreo para detectar frames idénticos y evitar recodificarlos.
