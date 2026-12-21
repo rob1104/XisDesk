@@ -128,9 +128,7 @@ impl Default for HostStreamSettings {
             max_width: DEFAULT_MAX_JPEG_WIDTH,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             fps: DEFAULT_FPS,
-            // Motor principal probado (JPEG HD por chunks): arranca al instante en cualquier Windows
-            // sin riesgo de bloqueos o pérdidas de IDR de OpenH264 sobre UDP.
-            use_jpeg_fallback: true,
+            use_jpeg_fallback: false,
         }
     }
 }
@@ -593,12 +591,7 @@ fn spawn_host_loops(
             let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
             let target_fps = current.fps.clamp(5, 60);
             let prev_hash = last_hash;
-            let refresh_interval = if current.use_jpeg_fallback {
-                Duration::from_millis(900)
-            } else {
-                KEYFRAME_INTERVAL
-            };
-            let periodic_idr = last_keyframe.elapsed() >= refresh_interval;
+            let periodic_idr = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
             let want_idr = kf_tx.swap(false, Ordering::SeqCst) || periodic_idr;
 
             let work = tokio::task::spawn_blocking(move || {
@@ -881,8 +874,15 @@ fn spawn_controller_loop(
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut reassembler = EncodedFrameReassembler::new();
         let mut jpeg_reassembler = VideoFrameReassembler::new();
-        // Lazy: solo se instancia OpenH264Decoder si realmente llegan paquetes H.264 (0x19).
-        let mut decoder_opt: Option<OpenH264Decoder> = None;
+        let mut decoder_opt = match OpenH264Decoder::new() {
+            Ok(dec) => Some(dec),
+            Err(err) => {
+                if let Ok(mut st) = video_stats.lock() {
+                    st.last_error = err.to_string();
+                }
+                None
+            }
+        };
         let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
 
         if let Ok(req) = encode_tagged_json(
@@ -898,9 +898,11 @@ fn spawn_controller_loop(
             let _ = relay.send_opaque(&kf).await;
         }
 
-        // Segundo intento rápido (450 ms) por si el Host terminó de registrarse en el Relay justo después.
+        // Segundo intento rápido (450 ms) y watchdog de respaldo JPEG automático a los 4.5 s
+        // si por pérdida extrema UDP no se logró decodificar ningún IDR H.264.
         let relay_kf_warmup = relay.clone();
         let stop_kf_warmup = stop_flag.clone();
+        let stats_watchdog = video_stats.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(450)).await;
             if stop_kf_warmup.load(Ordering::SeqCst) {
@@ -911,6 +913,27 @@ fn spawn_controller_loop(
                 &SessionControlCommand::RequestKeyframe,
             ) {
                 let _ = relay_kf_warmup.send_opaque(&kf).await;
+            }
+            tokio::time::sleep(Duration::from_millis(4_000)).await;
+            if stop_kf_warmup.load(Ordering::SeqCst) {
+                return;
+            }
+            let decoded = stats_watchdog
+                .lock()
+                .map(|s| s.frames_decoded)
+                .unwrap_or(0);
+            if decoded == 0 {
+                tracing::warn!(
+                    "0 frames H.264 decodificados tras 4.5s; activando respaldo automático JPEG HD"
+                );
+                if let Ok(cmd) = encode_tagged_json(
+                    RELAY_MSG_SESSION_CONTROL,
+                    &SessionControlCommand::SetVideoCodec {
+                        codec: "jpeg".to_string(),
+                    },
+                ) {
+                    let _ = relay_kf_warmup.send_opaque(&cmd).await;
+                }
             }
         });
 
@@ -945,16 +968,6 @@ fn spawn_controller_loop(
                                 }
                             }
                             if let Some(encoded_pkt) = res.completed {
-                                if decoder_opt.is_none() {
-                                    match OpenH264Decoder::new() {
-                                        Ok(dec) => decoder_opt = Some(dec),
-                                        Err(err) => {
-                                            if let Ok(mut st) = video_stats.lock() {
-                                                st.last_error = err.to_string();
-                                            }
-                                        }
-                                    }
-                                }
                                 if let Some(mut decoder) = decoder_opt.take() {
                                     let is_kf = encoded_pkt.is_keyframe;
                                     let ts_us = encoded_pkt.timestamp_ms * 1_000;
@@ -1009,17 +1022,9 @@ fn spawn_controller_loop(
                             }
                         }
                         RELAY_MSG_VIDEO_CHUNK => {
-                            if let Ok(mut st) = video_stats.lock() {
-                                st.chunks_rx += 1;
-                            }
                             if let Some((width, height, jpeg_bytes)) =
                                 jpeg_reassembler.push_chunk(&packet)
                             {
-                                if let Ok(mut st) = video_stats.lock() {
-                                    st.frames_completed += 1;
-                                    st.frames_decoded += 1;
-                                    st.last_res = format!("{width}x{height} JPEG");
-                                }
                                 let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
                                 let _ = app.emit(
                                     "remote-frame",
@@ -1035,11 +1040,6 @@ fn spawn_controller_loop(
                             if let Ok((width, height, jpeg_bytes)) =
                                 unpack_relay_video_packet(&packet)
                             {
-                                if let Ok(mut st) = video_stats.lock() {
-                                    st.frames_completed += 1;
-                                    st.frames_decoded += 1;
-                                    st.last_res = format!("{width}x{height} JPEG");
-                                }
                                 let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
                                 let _ = app.emit(
                                     "remote-frame",

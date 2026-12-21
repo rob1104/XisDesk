@@ -261,12 +261,10 @@ function startVideoRenderLoop(): void {
   if (renderLoopActive) return
   renderLoopActive = true
   let lastKfRetry = performance.now()
-  let lastPull = 0
   const tick = () => {
     if (!renderLoopActive) return
-    const now = performance.now()
-    if (!hasH264Frame.value && !frameDataUrl.value && now - lastKfRetry >= 1500) {
-      lastKfRetry = now
+    if (!hasH264Frame.value && performance.now() - lastKfRetry >= 1500) {
+      lastKfRetry = performance.now()
       void requestRemoteKeyframe().catch(() => {})
       void getVideoStats()
         .then((st) => {
@@ -274,11 +272,7 @@ function startVideoRenderLoop(): void {
         })
         .catch(() => {})
     }
-    // Solo consultar pullLatestVideoFrame si estamos recibiendo H.264 o esperando el primer frame (a 10Hz).
-    const shouldPull =
-      hasH264Frame.value || (!frameDataUrl.value && now - lastPull >= 100)
-    if (shouldPull && !pullInFlight) {
-      lastPull = now
+    if (!pullInFlight) {
       pullInFlight = true
       void pullLatestVideoFrame()
         .then((raw) => {
