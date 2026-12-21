@@ -679,14 +679,14 @@ async fn send_file_over_session(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<String, String> {
-    let relay = {
+    let (relay, file_acks) = {
         let guard = state.active_session.lock().await;
         match guard.as_ref() {
-            Some(session) => session.relay.clone(),
+            Some(session) => (session.relay.clone(), session.file_acks.clone()),
             None => return Err("no hay sesión remota activa".to_string()),
         }
     };
-    send_file_via_relay(&app, &relay, &file_path).await
+    send_file_via_relay(&app, &relay, &file_acks, &file_path).await
 }
 
 #[tauri::command]
@@ -797,14 +797,147 @@ async fn send_file_bytes_over_session(
     let data = BASE64_STANDARD
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("archivo codificado inválido: {e}"))?;
-    let relay = {
+    let (relay, file_acks) = {
         let guard = state.active_session.lock().await;
         match guard.as_ref() {
-            Some(session) => session.relay.clone(),
+            Some(session) => (session.relay.clone(), session.file_acks.clone()),
             None => return Err("no hay sesión remota activa".to_string()),
         }
     };
-    send_file_bytes_via_relay(&app, &relay, file_name, data).await
+    send_file_bytes_via_relay(&app, &relay, &file_acks, file_name, data).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DefaultPaths {
+    videos_dir: String,
+    pictures_dir: String,
+    chat_dir: String,
+}
+
+fn resolve_xisdesk_media_dir(app: &AppHandle, kind: &str, custom_dir: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(custom) = custom_dir {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let base = match kind {
+        "videos" => app
+            .path()
+            .video_dir()
+            .or_else(|_| app.path().document_dir())
+            .or_else(|_| app.path().app_data_dir())
+            .map_err(|e| e.to_string())?
+            .join("XisDesk"),
+        "pictures" => app
+            .path()
+            .picture_dir()
+            .or_else(|_| app.path().document_dir())
+            .or_else(|_| app.path().app_data_dir())
+            .map_err(|e| e.to_string())?
+            .join("XisDesk"),
+        _ => app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("chat"),
+    };
+    Ok(base)
+}
+
+#[tauri::command]
+fn get_default_paths(app: AppHandle) -> Result<DefaultPaths, String> {
+    Ok(DefaultPaths {
+        videos_dir: resolve_xisdesk_media_dir(&app, "videos", None)?
+            .display()
+            .to_string(),
+        pictures_dir: resolve_xisdesk_media_dir(&app, "pictures", None)?
+            .display()
+            .to_string(),
+        chat_dir: resolve_xisdesk_media_dir(&app, "chat", None)?
+            .display()
+            .to_string(),
+    })
+}
+
+#[tauri::command]
+fn save_recording_file(
+    app: AppHandle,
+    custom_dir: Option<String>,
+    file_name: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let safe = xisdesk_file_transfer::sanitize_relative_path(&file_name)
+        .map_err(|e| e.to_string())?;
+    let dir = resolve_xisdesk_media_dir(&app, "videos", custom_dir.as_deref())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(safe);
+    let bytes = BASE64_STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("grabación base64 inválida: {e}"))?;
+    std::fs::write(&target, &bytes).map_err(|e| format!("no se pudo guardar grabación: {e}"))?;
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+fn save_screenshot_file(
+    app: AppHandle,
+    custom_dir: Option<String>,
+    file_name: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let safe = xisdesk_file_transfer::sanitize_relative_path(&file_name)
+        .map_err(|e| e.to_string())?;
+    let dir = resolve_xisdesk_media_dir(&app, "pictures", custom_dir.as_deref())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(safe);
+    let bytes = BASE64_STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("captura base64 inválida: {e}"))?;
+    std::fs::write(&target, &bytes).map_err(|e| format!("no se pudo guardar captura: {e}"))?;
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+fn append_chat_history(
+    app: AppHandle,
+    custom_dir: Option<String>,
+    session_label: String,
+    line: String,
+) -> Result<String, String> {
+    use std::io::Write;
+    let clean_label: String = session_label
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = resolve_xisdesk_media_dir(&app, "chat", custom_dir.as_deref())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(format!("chat_{clean_label}.txt"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| e.to_string())?;
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+fn open_folder_in_explorer(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let _ = std::fs::create_dir_all(&p);
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1088,7 +1221,12 @@ pub fn run() {
             set_minimize_to_tray,
             install_from_server,
             check_for_update,
-            install_update
+            install_update,
+            get_default_paths,
+            save_recording_file,
+            save_screenshot_file,
+            append_chat_history,
+            open_folder_in_explorer
         ])
         .run(tauri::generate_context!());
 

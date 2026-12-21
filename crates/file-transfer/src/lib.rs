@@ -166,6 +166,97 @@ impl TransferReceiver {
     }
 }
 
+/// Receptor en disco en streaming con buffer de reordenamiento para UDP y validación SHA-256.
+/// Soporta archivos de cualquier tamaño (incluso varios GB) usando memoria constante (< 2 MiB).
+pub struct DiskTransferReceiver {
+    pub transfer_id: Uuid,
+    pub expected_bytes: u64,
+    pub expected_sha256: String,
+    pub target_path: PathBuf,
+    file: std::fs::File,
+    committed_bytes: u64,
+    hasher: xisdesk_security::StreamingSha256,
+    ooo_chunks: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl DiskTransferReceiver {
+    pub fn create(
+        transfer_id: Uuid,
+        expected_bytes: u64,
+        expected_sha256: String,
+        target_path: PathBuf,
+    ) -> std::io::Result<Self> {
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(&target_path)?;
+        Ok(Self {
+            transfer_id,
+            expected_bytes,
+            expected_sha256,
+            target_path,
+            file,
+            committed_bytes: 0,
+            hasher: xisdesk_security::StreamingSha256::new(),
+            ooo_chunks: std::collections::BTreeMap::new(),
+        })
+    }
+
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
+    }
+
+    /// Inserta un chunk (en orden o desordenado), vuelca a disco todo lo contiguo y devuelve el progreso.
+    pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> std::io::Result<TransferProgress> {
+        use std::io::Write;
+        if data.is_empty() || offset + (data.len() as u64) <= self.committed_bytes {
+            return Ok(TransferProgress::compute(
+                self.transfer_id,
+                self.committed_bytes,
+                self.expected_bytes,
+            ));
+        }
+
+        if offset == self.committed_bytes {
+            self.file.write_all(data)?;
+            self.hasher.update(data);
+            self.committed_bytes += data.len() as u64;
+        } else if offset > self.committed_bytes && self.ooo_chunks.len() < 64 {
+            self.ooo_chunks
+                .entry(offset)
+                .or_insert_with(|| data.to_vec());
+        }
+
+        // Volcar a disco cualquier chunk futuro que ahora ya sea contiguo.
+        while let Some(next) = self.ooo_chunks.remove(&self.committed_bytes) {
+            self.file.write_all(&next)?;
+            self.hasher.update(&next);
+            self.committed_bytes += next.len() as u64;
+        }
+
+        Ok(TransferProgress::compute(
+            self.transfer_id,
+            self.committed_bytes,
+            self.expected_bytes,
+        ))
+    }
+
+    pub fn finalize_and_verify(mut self) -> Result<PathBuf> {
+        use std::io::Write;
+        let _ = self.file.flush();
+        drop(self.file);
+        let actual_hash = self.hasher.finalize_hex();
+        if actual_hash != self.expected_sha256 {
+            let _ = std::fs::remove_file(&self.target_path);
+            return Err(FileTransferError::IntegrityMismatch {
+                expected: self.expected_sha256,
+                actual: actual_hash,
+            });
+        }
+        Ok(self.target_path)
+    }
+}
+
 pub fn encode_file_message(msg: &FileTransferMessage) -> Result<Frame> {
     let payload = serde_json::to_vec(msg)?;
     Ok(Frame::new(

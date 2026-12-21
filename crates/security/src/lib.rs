@@ -461,3 +461,41 @@ mod password_tests {
         Ok(())
     }
 }
+
+/// Calculador SHA-256 en streaming para archivos de cualquier tamaño sin cargarlos en RAM.
+#[derive(Debug, Default)]
+pub struct StreamingSha256 {
+    hasher: Sha256,
+}
+
+impl StreamingSha256 {
+    pub fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        hex_encode(&self.hasher.finalize())
+    }
+}
+
+/// Calcula el SHA-256 hexadecimal de un archivo en disco leyendo en bloques de 1 MiB.
+pub fn sha256_file_hex(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = StreamingSha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}

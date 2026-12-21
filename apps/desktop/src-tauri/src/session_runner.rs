@@ -26,7 +26,7 @@ use xisdesk_capture::{
     RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE, RELAY_MSG_SESSION_CONTROL,
     RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE,
 };
-use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
+use xisdesk_file_transfer::{sanitize_relative_path, DiskTransferReceiver, FileTransferMessage};
 use xisdesk_input::{InputBackend, InputEvent};
 use xisdesk_network::RelayClient;
 use xisdesk_platform_windows::{
@@ -34,13 +34,15 @@ use xisdesk_platform_windows::{
     WindowsSendInput,
 };
 use xisdesk_protocol::{ChatMessage, PeerRole};
-use xisdesk_security::sha256_hex;
+use xisdesk_security::{sha256_file_hex, sha256_hex};
 
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 0; // 0 = resolución nativa completa
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_FPS: u8 = 30;
-const UDP_FILE_CHUNK_SIZE: usize = 48_000; // Binario crudo sin expansión JSON
+const UDP_FILE_CHUNK_SIZE: usize = 32_768; // 32 KiB por datagrama UDP (seguro contra fragmentación)
 const FILE_BIN_HEADER_LEN: usize = 25; // [tag:1][transfer_id:16][offset:8]
+const RELAY_MSG_FILE_ACK: u8 = 0x1C; // [tag:1][transfer_id:16][committed_offset:8]
+const FILE_WINDOW_CHUNKS: usize = 16; // 512 KiB por ventana antes de esperar ACK
 
 /// Estadísticas en vivo del flujo H.264 para diagnóstico inmediato en pantalla.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -105,8 +107,11 @@ impl Default for HostStreamSettings {
 }
 
 struct PendingFile {
-    relative_path: String,
-    receiver: TransferReceiver,
+    display_name: String,
+    is_clip_file: bool,
+    receiver: DiskTransferReceiver,
+    chunks_since_ack: u32,
+    last_emit: std::time::Instant,
 }
 
 /// Controla el ciclo de vida de la sesión activa en segundo plano.
@@ -117,6 +122,7 @@ pub struct ActiveSession {
     pub clipboard_enabled: Arc<AtomicBool>,
     pub pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
     pub video_stats: Arc<Mutex<VideoStats>>,
+    pub file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 }
 
 impl ActiveSession {
@@ -133,29 +139,58 @@ fn encode_tagged_json<T: Serialize>(tag: u8, value: &T) -> Result<Vec<u8>, Strin
     Ok(packet)
 }
 
-fn save_received_file(
-    app: &AppHandle,
-    relative_path: &str,
-    bytes: &[u8],
-) -> Result<PathBuf, String> {
-    let safe_rel = sanitize_relative_path(relative_path).map_err(|e| e.to_string())?;
-    // Guardar directamente en el Escritorio visible (como AnyDesk al soltar en pantalla).
-    let base_dir = app
-        .path()
-        .desktop_dir()
-        .or_else(|_| app.path().download_dir())
-        .or_else(|_| app.path().app_data_dir())
-        .map_err(|e| format!("no se pudo resolver carpeta destino (Escritorio/Descargas): {e}"))?;
-    let target = base_dir.join(safe_rel);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
-    Ok(target)
+const CLIPBOARD_FILE_PREFIX: &str = "__xisclip__";
+
+fn encode_file_ack_packet(transfer_id: Uuid, committed_offset: u64) -> [u8; FILE_BIN_HEADER_LEN] {
+    let mut pkt = [0u8; FILE_BIN_HEADER_LEN];
+    pkt[0] = RELAY_MSG_FILE_ACK;
+    pkt[1..17].copy_from_slice(transfer_id.as_bytes());
+    pkt[17..25].copy_from_slice(&committed_offset.to_be_bytes());
+    pkt
 }
 
-fn handle_incoming_file_bin_chunk(
+fn handle_incoming_file_ack(file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>, packet: &[u8]) {
+    if packet.len() < FILE_BIN_HEADER_LEN || packet[0] != RELAY_MSG_FILE_ACK {
+        return;
+    }
+    let Ok(id_bytes) = <[u8; 16]>::try_from(&packet[1..17]) else {
+        return;
+    };
+    let Ok(off_bytes) = <[u8; 8]>::try_from(&packet[17..25]) else {
+        return;
+    };
+    let transfer_id = Uuid::from_bytes(id_bytes);
+    let offset = u64::from_be_bytes(off_bytes);
+    if let Ok(mut map) = file_acks.lock() {
+        let entry = map.entry(transfer_id).or_insert(0);
+        if offset > *entry {
+            *entry = offset;
+        }
+    }
+}
+
+fn resolve_target_path(app: &AppHandle, file_name: &str, is_clip_file: bool) -> Result<PathBuf, String> {
+    let safe_rel = sanitize_relative_path(file_name).map_err(|e| e.to_string())?;
+    let base_dir = if is_clip_file {
+        app.path()
+            .app_cache_dir()
+            .or_else(|_| app.path().app_data_dir())
+            .or_else(|_| app.path().download_dir())
+            .map_err(|e| format!("no se pudo resolver carpeta caché de portapapeles: {e}"))?
+            .join("clipboard_cache")
+    } else {
+        app.path()
+            .desktop_dir()
+            .or_else(|_| app.path().download_dir())
+            .or_else(|_| app.path().app_data_dir())
+            .map_err(|e| format!("no se pudo resolver carpeta destino (Escritorio/Descargas): {e}"))?
+    };
+    Ok(base_dir.join(safe_rel))
+}
+
+async fn handle_incoming_file_bin_chunk(
     app: &AppHandle,
+    relay: &RelayClient,
     pending: &mut HashMap<Uuid, PendingFile>,
     packet: &[u8],
 ) {
@@ -172,51 +207,45 @@ fn handle_incoming_file_bin_chunk(
     let offset = u64::from_be_bytes(off_bytes);
     let data = &packet[FILE_BIN_HEADER_LEN..];
 
+    let mut ack_to_send: Option<u64> = None;
     if let Some(entry) = pending.get_mut(&transfer_id) {
         if let Ok(progress) = entry.receiver.push_chunk(offset, data) {
-            let _ = app.emit(
-                "file-transfer-progress",
-                FileTransferProgressEvent {
-                    transfer_id: transfer_id.to_string(),
-                    file_name: entry.relative_path.clone(),
-                    direction: "receive".to_string(),
-                    bytes_transferred: progress.bytes_transferred,
-                    total_bytes: progress.total_bytes,
-                    percent: progress.percent,
-                    status: "in_progress".to_string(),
-                    detail: None,
-                },
-            );
+            entry.chunks_since_ack += 1;
+            let committed = entry.receiver.committed_bytes();
+            if entry.chunks_since_ack >= 8 || committed >= entry.receiver.expected_bytes {
+                entry.chunks_since_ack = 0;
+                ack_to_send = Some(committed);
+            }
+            if entry.last_emit.elapsed() >= Duration::from_millis(120)
+                || committed >= entry.receiver.expected_bytes
+            {
+                entry.last_emit = std::time::Instant::now();
+                let _ = app.emit(
+                    "file-transfer-progress",
+                    FileTransferProgressEvent {
+                        transfer_id: transfer_id.to_string(),
+                        file_name: entry.display_name.clone(),
+                        direction: "receive".to_string(),
+                        bytes_transferred: progress.bytes_transferred,
+                        total_bytes: progress.total_bytes,
+                        percent: progress.percent,
+                        status: "in_progress".to_string(),
+                        detail: None,
+                    },
+                );
+            }
         }
     }
-}
 
-const CLIPBOARD_FILE_PREFIX: &str = "__clip__/";
-const MAX_CLIPBOARD_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB por archivo copiado
-
-fn save_clipboard_cached_file(
-    app: &AppHandle,
-    file_name: &str,
-    bytes: &[u8],
-) -> Result<PathBuf, String> {
-    let safe_rel = sanitize_relative_path(file_name).map_err(|e| e.to_string())?;
-    let base_dir = app
-        .path()
-        .app_cache_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .or_else(|_| app.path().download_dir())
-        .map_err(|e| format!("no se pudo resolver carpeta caché de portapapeles: {e}"))?
-        .join("clipboard_cache");
-    let target = base_dir.join(safe_rel);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if let Some(committed) = ack_to_send {
+        let ack = encode_file_ack_packet(transfer_id, committed);
+        let _ = relay.send_opaque(&ack).await;
     }
-    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
-    Ok(target)
 }
 
-fn handle_incoming_file_msg(
+async fn handle_incoming_file_msg(
     app: &AppHandle,
+    relay: &RelayClient,
     pending: &mut HashMap<Uuid, PendingFile>,
     msg: FileTransferMessage,
     last_clip_hash: &Arc<Mutex<String>>,
@@ -229,18 +258,52 @@ fn handle_incoming_file_msg(
             sha256_hex: expected_hash,
             ..
         } => {
-            let receiver = TransferReceiver::new(transfer_id, total_bytes, expected_hash);
-            pending.insert(
-                transfer_id,
-                PendingFile {
-                    relative_path: relative_path.clone(),
-                    receiver,
-                },
-            );
+            // Si ya existe (reintento de Offer), solo reenviar ACK con el offset actual.
+            if let Some(existing) = pending.get(&transfer_id) {
+                let ack = encode_file_ack_packet(transfer_id, existing.receiver.committed_bytes());
+                let _ = relay.send_opaque(&ack).await;
+                return;
+            }
+
+            let is_clip_file = relative_path.starts_with(CLIPBOARD_FILE_PREFIX);
             let display_name = relative_path
                 .strip_prefix(CLIPBOARD_FILE_PREFIX)
                 .unwrap_or(&relative_path)
                 .to_string();
+
+            let target_path = match resolve_target_path(app, &display_name, is_clip_file) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(error = %err, "ruta inválida para archivo entrante");
+                    return;
+                }
+            };
+            let receiver = match DiskTransferReceiver::create(
+                transfer_id,
+                total_bytes,
+                expected_hash,
+                target_path,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(error = %err, "no se pudo crear archivo receptor en disco");
+                    return;
+                }
+            };
+
+            pending.insert(
+                transfer_id,
+                PendingFile {
+                    display_name: display_name.clone(),
+                    is_clip_file,
+                    receiver,
+                    chunks_since_ack: 0,
+                    last_emit: std::time::Instant::now(),
+                },
+            );
+            let ack = encode_file_ack_packet(transfer_id, 0);
+            let _ = relay.send_opaque(&ack).await;
+
             let _ = app.emit(
                 "file-transfer-progress",
                 FileTransferProgressEvent {
@@ -262,16 +325,11 @@ fn handle_incoming_file_msg(
         } => {
             if let Some(entry) = pending.get_mut(&transfer_id) {
                 if let Ok(progress) = entry.receiver.push_chunk(offset, &data) {
-                    let display_name = entry
-                        .relative_path
-                        .strip_prefix(CLIPBOARD_FILE_PREFIX)
-                        .unwrap_or(&entry.relative_path)
-                        .to_string();
                     let _ = app.emit(
                         "file-transfer-progress",
                         FileTransferProgressEvent {
                             transfer_id: transfer_id.to_string(),
-                            file_name: display_name,
+                            file_name: entry.display_name.clone(),
                             direction: "receive".to_string(),
                             bytes_transferred: progress.bytes_transferred,
                             total_bytes: progress.total_bytes,
@@ -284,26 +342,24 @@ fn handle_incoming_file_msg(
             }
         }
         FileTransferMessage::Complete { transfer_id, .. } => {
+            // Si aún faltan bytes por pérdida de paquetes, responder con el offset exacto para que el emisor retransmita.
+            if let Some(entry) = pending.get(&transfer_id) {
+                let committed = entry.receiver.committed_bytes();
+                if committed < entry.receiver.expected_bytes {
+                    let ack = encode_file_ack_packet(transfer_id, committed);
+                    let _ = relay.send_opaque(&ack).await;
+                    return;
+                }
+            }
+
             if let Some(entry) = pending.remove(&transfer_id) {
                 let total = entry.receiver.expected_bytes;
-                let is_clip_file = entry.relative_path.starts_with(CLIPBOARD_FILE_PREFIX);
-                let real_name = entry
-                    .relative_path
-                    .strip_prefix(CLIPBOARD_FILE_PREFIX)
-                    .unwrap_or(&entry.relative_path)
-                    .to_string();
+                let is_clip_file = entry.is_clip_file;
+                let real_name = entry.display_name;
 
-                let save_result = entry
-                    .receiver
-                    .finalize_and_verify()
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| {
-                        if is_clip_file {
-                            save_clipboard_cached_file(app, &real_name, &bytes)
-                        } else {
-                            save_received_file(app, &real_name, &bytes)
-                        }
-                    });
+                let save_result = entry.receiver.finalize_and_verify().map_err(|e| e.to_string());
+                let ack = encode_file_ack_packet(transfer_id, u64::MAX);
+                let _ = relay.send_opaque(&ack).await;
 
                 match save_result {
                     Ok(saved_path) => {
@@ -357,6 +413,10 @@ fn handle_incoming_file_msg(
                         );
                     }
                 }
+            } else {
+                // Reintento de Complete después de haber finalizado: reconfirmar ACK final.
+                let ack = encode_file_ack_packet(transfer_id, u64::MAX);
+                let _ = relay.send_opaque(&ack).await;
             }
         }
         FileTransferMessage::Cancel {
@@ -368,7 +428,7 @@ fn handle_incoming_file_msg(
                     "file-transfer-progress",
                     FileTransferProgressEvent {
                         transfer_id: transfer_id.to_string(),
-                        file_name: entry.relative_path,
+                        file_name: entry.display_name,
                         direction: "receive".to_string(),
                         bytes_transferred: 0,
                         total_bytes: entry.receiver.expected_bytes,
@@ -394,6 +454,7 @@ fn spawn_clipboard_watcher(
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_hash: Arc<Mutex<String>>,
+    file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LocalClipboardItem>();
 
@@ -434,7 +495,13 @@ fn spawn_clipboard_watcher(
             last_seq = seq;
 
             // 1. Verificar primero si el usuario copió archivo(s) en el Explorador de Windows (`CF_HDROP`).
-            let files = get_clipboard_files();
+            let files: Vec<PathBuf> = get_clipboard_files()
+                .into_iter()
+                .filter(|p| {
+                    // Nunca reenviar un archivo recién recibido desde clipboard_cache (evitar eco).
+                    !p.to_string_lossy().contains("clipboard_cache")
+                })
+                .collect();
             if !files.is_empty() {
                 let joined = files
                     .iter()
@@ -498,22 +565,26 @@ fn spawn_clipboard_watcher(
                     }
                 }
                 LocalClipboardItem::Files(paths) => {
-                    for path in paths.into_iter().take(10) {
+                    // Sin límite de tamaño: streaming directo desde disco con ventanas y ACK confiable.
+                    for path in paths.into_iter().take(20) {
                         let Ok(meta) = std::fs::metadata(&path) else {
                             continue;
                         };
-                        if !meta.is_file() || meta.len() > MAX_CLIPBOARD_FILE_BYTES {
+                        if !meta.is_file() {
                             continue;
                         }
                         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                             continue;
                         };
-                        let Ok(bytes) = std::fs::read(&path) else {
-                            continue;
-                        };
                         let clip_name = format!("{CLIPBOARD_FILE_PREFIX}{name}");
-                        if let Err(err) =
-                            send_file_bytes_via_relay(&app, &relay, clip_name, bytes).await
+                        if let Err(err) = send_file_path_via_relay(
+                            &app,
+                            &relay,
+                            &file_acks,
+                            &path,
+                            Some(clip_name),
+                        )
+                        .await
                         {
                             tracing::warn!(error = %err, "error enviando archivo de portapapeles");
                         }
@@ -581,6 +652,7 @@ pub async fn start_relay_session(
     let last_clip_hash = Arc::new(Mutex::new(String::new()));
     let pending_tiles = Arc::new(Mutex::new(Vec::<TilePacket>::new()));
     let video_stats = Arc::new(Mutex::new(VideoStats::default()));
+    let file_acks = Arc::new(Mutex::new(HashMap::<Uuid, u64>::new()));
 
     let _ = app.emit(
         "session-status",
@@ -598,6 +670,7 @@ pub async fn start_relay_session(
         stop_flag.clone(),
         clipboard_enabled.clone(),
         last_clip_hash.clone(),
+        file_acks.clone(),
     );
 
     match role {
@@ -608,6 +681,7 @@ pub async fn start_relay_session(
                 stop_flag.clone(),
                 clipboard_enabled.clone(),
                 last_clip_hash,
+                file_acks.clone(),
             );
         }
         PeerRole::Controller => {
@@ -619,6 +693,7 @@ pub async fn start_relay_session(
                 last_clip_hash,
                 pending_tiles.clone(),
                 video_stats.clone(),
+                file_acks.clone(),
             );
         }
     }
@@ -630,6 +705,7 @@ pub async fn start_relay_session(
         clipboard_enabled,
         pending_tiles,
         video_stats,
+        file_acks,
     })
 }
 
@@ -653,6 +729,7 @@ fn spawn_host_loops(
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_clip_hash: Arc<Mutex<String>>,
+    file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
     let settings = Arc::new(Mutex::new(HostStreamSettings::default()));
     let monitors_cache = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
@@ -716,12 +793,19 @@ fn spawn_host_loops(
 
             match frame_res {
                 Ok(Ok(tiles)) => {
+                    let is_large_burst = tiles.len() > 24;
                     for (idx, tile_pkt) in tiles.iter().enumerate() {
                         if let Err(err) = relay_tx.send_opaque(tile_pkt).await {
                             tracing::warn!(error = %err, "error al enviar tile JPEG por relay");
                             break;
                         }
-                        if idx % 8 == 7 {
+                        if is_large_burst {
+                            // Ritmo suave en ráfagas grandes (cambio de monitor o 2 monitores)
+                            // para evitar desbordar el buffer UDP del receptor y eliminar cuadros negros.
+                            if idx % 10 == 9 {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        } else if idx % 8 == 7 {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -848,14 +932,25 @@ fn spawn_host_loops(
                             {
                                 handle_incoming_file_msg(
                                     &app_rx,
+                                    &relay_rx,
                                     &mut pending_files,
                                     msg,
                                     &last_clip_hash,
-                                );
+                                )
+                                .await;
                             }
                         }
                         RELAY_MSG_FILE_BIN_CHUNK => {
-                            handle_incoming_file_bin_chunk(&app_rx, &mut pending_files, &packet);
+                            handle_incoming_file_bin_chunk(
+                                &app_rx,
+                                &relay_rx,
+                                &mut pending_files,
+                                &packet,
+                            )
+                            .await;
+                        }
+                        RELAY_MSG_FILE_ACK => {
+                            handle_incoming_file_ack(&file_acks, &packet);
                         }
                         RELAY_MSG_SESSION_BYE => {
                             stop_rx.store(true, Ordering::SeqCst);
@@ -882,6 +977,7 @@ fn spawn_host_loops(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_controller_loop(
     app: AppHandle,
     relay: Arc<RelayClient>,
@@ -890,6 +986,7 @@ fn spawn_controller_loop(
     last_clip_hash: Arc<Mutex<String>>,
     pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
     video_stats: Arc<Mutex<VideoStats>>,
+    file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
@@ -1025,14 +1122,25 @@ fn spawn_controller_loop(
                             {
                                 handle_incoming_file_msg(
                                     &app,
+                                    &relay,
                                     &mut pending_files,
                                     msg,
                                     &last_clip_hash,
-                                );
+                                )
+                                .await;
                             }
                         }
                         RELAY_MSG_FILE_BIN_CHUNK => {
-                            handle_incoming_file_bin_chunk(&app, &mut pending_files, &packet);
+                            handle_incoming_file_bin_chunk(
+                                &app,
+                                &relay,
+                                &mut pending_files,
+                                &packet,
+                            )
+                            .await;
+                        }
+                        RELAY_MSG_FILE_ACK => {
+                            handle_incoming_file_ack(&file_acks, &packet);
                         }
                         RELAY_MSG_SESSION_BYE => {
                             stop_flag.store(true, Ordering::SeqCst);
@@ -1107,38 +1215,47 @@ pub async fn send_chat_via_relay(
     Ok(msg)
 }
 
-/// Envía un archivo desde ruta local por chunks de `32 KB` con verificación SHA-256 al final.
-pub async fn send_file_via_relay(
-    app: &AppHandle,
-    relay: &RelayClient,
-    file_path: &str,
-) -> Result<String, String> {
-    let path = PathBuf::from(file_path);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "nombre de archivo inválido".to_string())?
-        .to_string();
-
-    let data = std::fs::read(&path).map_err(|e| format!("no se pudo leer archivo: {e}"))?;
-    send_file_bytes_via_relay(app, relay, file_name, data).await
+fn current_file_ack(file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>, transfer_id: Uuid) -> Option<u64> {
+    file_acks.lock().ok().and_then(|m| m.get(&transfer_id).copied())
 }
 
-/// Envía un archivo desde bytes en memoria (útil para arrastrar y soltar en la pantalla remota).
-pub async fn send_file_bytes_via_relay(
+/// Envía un archivo desde disco en streaming (sin límite de tamaño, < 2 MiB RAM) con ventanas y ACK confiable.
+pub async fn send_file_path_via_relay(
     app: &AppHandle,
     relay: &RelayClient,
-    file_name: String,
-    data: Vec<u8>,
+    file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>,
+    path: &std::path::Path,
+    override_name: Option<String>,
 ) -> Result<String, String> {
-    let safe_name = sanitize_relative_path(&file_name)
+    use std::io::{Read, Seek, SeekFrom};
+
+    let raw_name = match override_name {
+        Some(n) => n,
+        None => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "nombre de archivo inválido".to_string())?
+            .to_string(),
+    };
+    let safe_name = sanitize_relative_path(&raw_name)
         .map_err(|e| e.to_string())?
         .to_string_lossy()
         .to_string();
-    let total_bytes = data.len() as u64;
-    let hash = sha256_hex(&data);
-    let transfer_id = Uuid::now_v7();
+    let display_name = safe_name
+        .strip_prefix(CLIPBOARD_FILE_PREFIX)
+        .unwrap_or(&safe_name)
+        .to_string();
 
+    let meta = std::fs::metadata(path).map_err(|e| format!("no se pudo leer archivo: {e}"))?;
+    let total_bytes = meta.len();
+
+    let path_for_hash = path.to_path_buf();
+    let hash = tokio::task::spawn_blocking(move || sha256_file_hex(&path_for_hash))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("error calculando SHA-256: {e}"))?;
+
+    let transfer_id = Uuid::now_v7();
     let offer = FileTransferMessage::Offer {
         transfer_id,
         relative_path: safe_name.clone(),
@@ -1146,64 +1263,140 @@ pub async fn send_file_bytes_via_relay(
         sha256_hex: hash.clone(),
         is_sensitive: false,
     };
-    relay
-        .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &offer)?)
-        .await
-        .map_err(|e| e.to_string())?;
+    let offer_pkt = encode_tagged_json(RELAY_MSG_FILE_MSG, &offer)?;
 
-    let mut offset = 0usize;
-    let id_bytes = transfer_id.as_bytes();
-    while offset < data.len() {
-        let end = (offset + UDP_FILE_CHUNK_SIZE).min(data.len());
-        let slice = &data[offset..end];
-        let mut packet = Vec::with_capacity(FILE_BIN_HEADER_LEN + slice.len());
-        packet.push(RELAY_MSG_FILE_BIN_CHUNK);
-        packet.extend_from_slice(id_bytes);
-        packet.extend_from_slice(&(offset as u64).to_be_bytes());
-        packet.extend_from_slice(slice);
-
+    // Enviar Offer con reintentos hasta recibir el primer ACK (0) del receptor.
+    let mut offer_acked = false;
+    for _ in 0..8 {
         relay
-            .send_opaque(&packet)
+            .send_opaque(&offer_pkt)
             .await
             .map_err(|e| e.to_string())?;
+        for _ in 0..15 {
+            if current_file_ack(file_acks, transfer_id).is_some() {
+                offer_acked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        if offer_acked {
+            break;
+        }
+    }
+    if !offer_acked {
+        return Err("el equipo remoto no respondió al inicio de transferencia".to_string());
+    }
 
-        offset = end;
-        let percent = if total_bytes == 0 {
-            100.0
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("no se pudo abrir archivo: {e}"))?;
+    let mut buf = vec![0u8; UDP_FILE_CHUNK_SIZE];
+    let id_bytes = transfer_id.as_bytes();
+    let mut offset: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut stalls: u32 = 0;
+
+    while offset < total_bytes {
+        let mut window_end = offset;
+        for chunk_idx in 0..FILE_WINDOW_CHUNKS {
+            if window_end >= total_bytes {
+                break;
+            }
+            file.seek(SeekFrom::Start(window_end))
+                .map_err(|e| format!("error seek archivo: {e}"))?;
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("error leyendo archivo: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let mut packet = Vec::with_capacity(FILE_BIN_HEADER_LEN + n);
+            packet.push(RELAY_MSG_FILE_BIN_CHUNK);
+            packet.extend_from_slice(id_bytes);
+            packet.extend_from_slice(&window_end.to_be_bytes());
+            packet.extend_from_slice(&buf[..n]);
+
+            relay
+                .send_opaque(&packet)
+                .await
+                .map_err(|e| e.to_string())?;
+            window_end += n as u64;
+
+            if chunk_idx % 4 == 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        // Esperar ACK del receptor hasta cubrir window_end (máx 220 ms por ventana).
+        let wait_start = std::time::Instant::now();
+        let mut acked = current_file_ack(file_acks, transfer_id).unwrap_or(0);
+        while acked < window_end && wait_start.elapsed() < Duration::from_millis(220) {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            acked = current_file_ack(file_acks, transfer_id).unwrap_or(0);
+        }
+
+        if acked > offset {
+            offset = acked.min(total_bytes);
+            stalls = 0;
         } else {
-            ((offset as f64 / total_bytes as f64) * 100.0) as f32
-        };
-        let _ = app.emit(
-            "file-transfer-progress",
-            FileTransferProgressEvent {
-                transfer_id: transfer_id.to_string(),
-                file_name: safe_name.clone(),
-                direction: "send".to_string(),
-                bytes_transferred: offset as u64,
-                total_bytes,
-                percent,
-                status: "in_progress".to_string(),
-                detail: None,
-            },
-        );
-        // Ceder turno brevemente sin dormir 15ms en Windows.
-        tokio::task::yield_now().await;
+            stalls += 1;
+            if stalls > 30 {
+                return Err("transferencia interrumpida por pérdida de conexión".to_string());
+            }
+        }
+
+        if last_emit.elapsed() >= Duration::from_millis(120) || offset >= total_bytes {
+            last_emit = std::time::Instant::now();
+            let percent = if total_bytes == 0 {
+                100.0
+            } else {
+                ((offset as f64 / total_bytes as f64) * 100.0) as f32
+            };
+            let _ = app.emit(
+                "file-transfer-progress",
+                FileTransferProgressEvent {
+                    transfer_id: transfer_id.to_string(),
+                    file_name: display_name.clone(),
+                    direction: "send".to_string(),
+                    bytes_transferred: offset,
+                    total_bytes,
+                    percent,
+                    status: "in_progress".to_string(),
+                    detail: None,
+                },
+            );
+        }
     }
 
     let complete = FileTransferMessage::Complete {
         transfer_id,
         verified_sha256_hex: hash,
     };
-    relay
-        .send_opaque(&encode_tagged_json(RELAY_MSG_FILE_MSG, &complete)?)
-        .await
-        .map_err(|e| e.to_string())?;
+    let complete_pkt = encode_tagged_json(RELAY_MSG_FILE_MSG, &complete)?;
+    for _ in 0..8 {
+        relay
+            .send_opaque(&complete_pkt)
+            .await
+            .map_err(|e| e.to_string())?;
+        for _ in 0..15 {
+            if current_file_ack(file_acks, transfer_id) == Some(u64::MAX) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        if current_file_ack(file_acks, transfer_id) == Some(u64::MAX) {
+            break;
+        }
+    }
+
+    if let Ok(mut map) = file_acks.lock() {
+        map.remove(&transfer_id);
+    }
 
     let _ = app.emit(
         "file-transfer-progress",
         FileTransferProgressEvent {
             transfer_id: transfer_id.to_string(),
-            file_name: safe_name,
+            file_name: display_name,
             direction: "send".to_string(),
             bytes_transferred: total_bytes,
             total_bytes,
@@ -1214,4 +1407,38 @@ pub async fn send_file_bytes_via_relay(
     );
 
     Ok(transfer_id.to_string())
+}
+
+/// Envía un archivo desde ruta local por streaming confiable sin límite de tamaño.
+pub async fn send_file_via_relay(
+    app: &AppHandle,
+    relay: &RelayClient,
+    file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>,
+    file_path: &str,
+) -> Result<String, String> {
+    let path = PathBuf::from(file_path);
+    send_file_path_via_relay(app, relay, file_acks, &path, None).await
+}
+
+/// Envía un archivo desde bytes en memoria (útil para arrastrar y soltar desde el navegador).
+pub async fn send_file_bytes_via_relay(
+    app: &AppHandle,
+    relay: &RelayClient,
+    file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<String, String> {
+    // Guardar brevemente en caché temporal para reutilizar exactamente el mismo canal streaming confiable.
+    let tmp_dir = app
+        .path()
+        .app_cache_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| e.to_string())?
+        .join("send_tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_path = tmp_dir.join(format!("{}.bin", Uuid::now_v7()));
+    std::fs::write(&tmp_path, &data).map_err(|e| e.to_string())?;
+    let res = send_file_path_via_relay(app, relay, file_acks, &tmp_path, Some(file_name)).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    res
 }

@@ -496,7 +496,7 @@ export function formatFriendlyConnectionError(raw: string): string {
   return clean || 'No se pudo completar la conexión con el equipo remoto.'
 }
 
-export async function fileToBase64(file: File): Promise<string> {
+export async function fileToBase64(file: File | Blob): Promise<string> {
   const buf = await file.arrayBuffer()
   const bytes = new Uint8Array(buf)
   let binary = ''
@@ -506,3 +506,54 @@ export async function fileToBase64(file: File): Promise<string> {
   }
   return btoa(binary)
 }
+
+export interface DefaultPaths {
+  videos_dir: string
+  pictures_dir: string
+  chat_dir: string
+}
+
+export async function getDefaultPaths(): Promise<DefaultPaths> {
+  return invoke<DefaultPaths>('get_default_paths')
+}
+
+export async function saveRecordingFile(
+  fileName: string,
+  dataBase64: string,
+  customDir?: string,
+): Promise<string> {
+  return invoke<string>('save_recording_file', {
+    customDir: customDir?.trim() ? customDir.trim() : null,
+    fileName,
+    dataBase64,
+  })
+}
+
+export async function saveScreenshotFile(
+  fileName: string,
+  dataBase64: string,
+  customDir?: string,
+): Promise<string> {
+  return invoke<string>('save_screenshot_file', {
+    customDir: customDir?.trim() ? customDir.trim() : null,
+    fileName,
+    dataBase64,
+  })
+}
+
+export async function appendChatHistory(
+  sessionLabel: string,
+  line: string,
+  customDir?: string,
+): Promise<string> {
+  return invoke<string>('append_chat_history', {
+    customDir: customDir?.trim() ? customDir.trim() : null,
+    sessionLabel,
+    line,
+  })
+}
+
+export async function openFolderInExplorer(path: string): Promise<void> {
+  return invoke<void>('open_folder_in_explorer', { path })
+}
+

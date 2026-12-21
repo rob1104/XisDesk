@@ -5,7 +5,9 @@ import { useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
+import { usePreferencesStore } from '../stores/preferencesStore'
 import {
+  appendChatHistory,
   disconnectSession,
   fileToBase64,
   formatFriendlyConnectionError,
@@ -21,6 +23,8 @@ import {
   requestRemoteKeyframe,
   requestRemoteMonitors,
   requestRemoteSession,
+  saveRecordingFile,
+  saveScreenshotFile,
   selectRemoteMonitor,
   sendChatMessage,
   sendClipboardText,
@@ -42,6 +46,7 @@ const ALL_MONITORS_ID = 999
 const $q = useQuasar()
 const router = useRouter()
 const store = useAppStore()
+const prefStore = usePreferencesStore()
 
 const viewportEl = ref<HTMLElement | null>(null)
 const imgEl = ref<HTMLImageElement | null>(null)
@@ -643,6 +648,7 @@ onMounted(async () => {
   unlisteners.push(
     await listenRemoteChat((msg) => {
       chatMessages.value.push(msg)
+      void persistChatLine(msg.sender_name, msg.text)
       if (!chatOpen.value) {
         unreadChat.value += 1
         playChatChime()
@@ -666,11 +672,13 @@ onMounted(async () => {
         disconnectedDetail.value = null
         reconnecting.value = false
       } else if (status.state === 'remote_disconnected') {
+        void stopRecordingAndSave()
         disconnectedTitle.value = 'Sesión finalizada'
         disconnectedDetail.value =
           status.detail || 'El equipo anfitrión finalizó la sesión.'
         reconnecting.value = false
       } else if (status.state === 'error' || status.state === 'signaling_disconnected') {
+        void stopRecordingAndSave()
         disconnectedTitle.value = 'Conexión interrumpida'
         disconnectedDetail.value = formatFriendlyConnectionError(
           status.detail || 'Se perdió la comunicación con el equipo remoto.',
@@ -686,9 +694,35 @@ onMounted(async () => {
       reconnecting.value = false
     }),
   )
+
+  // Aplicar preferencias guardadas del usuario (y por puesto de trabajo si está activado).
+  const hp = prefStore.getHostPrefs(store.activeRemoteDeviceId)
+  qualityPreset.value =
+    hp.qualityPreset === 'speed'
+      ? 'low'
+      : hp.qualityPreset === 'balanced'
+        ? 'balanced'
+        : 'native'
+  aspectMode.value =
+    hp.viewMode === 'original' ? 'actual' : hp.viewMode === 'stretch' ? 'stretch' : 'fit'
+  void applyQuality()
+  if (prefStore.prefs.startInFullscreen) {
+    void setFullscreenState(true)
+  }
+  if (prefStore.prefs.recordOutgoing) {
+    // Iniciar grabación automáticamente tan pronto llegue el primer frame al canvas.
+    const waitRec = window.setInterval(() => {
+      if (hasH264Frame.value && canvasEl.value && canvasEl.value.width > 0) {
+        window.clearInterval(waitRec)
+        startRecording()
+      }
+    }, 400)
+    window.setTimeout(() => window.clearInterval(waitRec), 15000)
+  }
 })
 
 onBeforeUnmount(() => {
+  void stopRecordingAndSave()
   releaseAllRemoteKeys()
   renderLoopActive = false
   if (rafId !== null) {
@@ -708,6 +742,137 @@ onBeforeUnmount(() => {
   }
 })
 
+// Grabación de sesión (.webm) y capturas de pantalla (.png)
+const isRecording = ref(false)
+const recordingSeconds = ref(0)
+let mediaRecorder: MediaRecorder | null = null
+let recordedChunks: Blob[] = []
+let recordingTimer: number | null = null
+
+const recordingClock = computed(() => {
+  const m = String(Math.floor(recordingSeconds.value / 60)).padStart(2, '0')
+  const s = String(recordingSeconds.value % 60).padStart(2, '0')
+  return `${m}:${s}`
+})
+
+function formatTimestampForFile(): string {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`
+}
+
+function startRecording(): void {
+  if (isRecording.value) return
+  const canvas = canvasEl.value
+  if (!canvas || canvas.width === 0 || canvas.height === 0) {
+    $q.notify({ type: 'warning', message: 'Espera a que cargue la pantalla remota para grabar.' })
+    return
+  }
+  try {
+    const stream = canvas.captureStream(30)
+    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+      ? 'video/webm;codecs=vp8'
+      : 'video/webm'
+    recordedChunks = []
+    const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2_500_000 })
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        recordedChunks.push(ev.data)
+      }
+    }
+    recorder.start(1000)
+    mediaRecorder = recorder
+    isRecording.value = true
+    recordingSeconds.value = 0
+    recordingTimer = window.setInterval(() => {
+      recordingSeconds.value += 1
+    }, 1000)
+    $q.notify({ type: 'negative', icon: 'fiber_manual_record', message: 'Grabación de sesión iniciada.' })
+  } catch (err) {
+    $q.notify({ type: 'warning', message: `No se pudo iniciar grabación: ${String(err)}` })
+  }
+}
+
+async function stopRecordingAndSave(): Promise<void> {
+  if (!isRecording.value || !mediaRecorder) return
+  const recorder = mediaRecorder
+  mediaRecorder = null
+  isRecording.value = false
+  if (recordingTimer !== null) {
+    window.clearInterval(recordingTimer)
+    recordingTimer = null
+  }
+  const chunks = await new Promise<Blob[]>((resolve) => {
+    recorder.onstop = () => resolve(recordedChunks.slice())
+    if (recorder.state !== 'inactive') {
+      recorder.stop()
+    } else {
+      resolve(recordedChunks.slice())
+    }
+  })
+  recordedChunks = []
+  if (chunks.length === 0) return
+
+  try {
+    const blob = new Blob(chunks, { type: 'video/webm' })
+    const b64 = await fileToBase64(blob)
+    const hostTag = (store.activeRemoteDeviceId ?? 'sesion').replace(/\D/g, '') || 'sesion'
+    const fileName = `XisDesk_${hostTag}_${formatTimestampForFile()}.webm`
+    const saved = await saveRecordingFile(fileName, b64, prefStore.effectiveRecordingDir())
+    $q.notify({
+      type: 'positive',
+      icon: 'movie',
+      timeout: 5000,
+      message: `Grabación guardada: ${saved}`,
+    })
+  } catch (err) {
+    $q.notify({ type: 'negative', message: `Error guardando grabación: ${String(err)}` })
+  }
+}
+
+function toggleRecording(): void {
+  if (isRecording.value) {
+    void stopRecordingAndSave()
+  } else {
+    startRecording()
+  }
+}
+
+async function takeScreenshot(): Promise<void> {
+  const canvas = canvasEl.value
+  if (!canvas || canvas.width === 0 || canvas.height === 0) {
+    $q.notify({ type: 'warning', message: 'No hay imagen activa para capturar.' })
+    return
+  }
+  try {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+    if (!blob) throw new Error('no se pudo generar PNG')
+    const b64 = await fileToBase64(blob)
+    const hostTag = (store.activeRemoteDeviceId ?? 'sesion').replace(/\D/g, '') || 'sesion'
+    const fileName = `Captura_${hostTag}_${formatTimestampForFile()}.png`
+    const saved = await saveScreenshotFile(fileName, b64, prefStore.effectiveScreenshotDir())
+    $q.notify({
+      type: 'positive',
+      icon: 'photo_camera',
+      timeout: 4500,
+      message: `Captura guardada: ${saved}`,
+    })
+  } catch (err) {
+    $q.notify({ type: 'negative', message: `Error al capturar pantalla: ${String(err)}` })
+  }
+}
+
+async function persistChatLine(sender: string, text: string): Promise<void> {
+  if (prefStore.prefs.chatHistoryMode === 'disabled' || !store.runtimeAvailable) return
+  const hostTag = (store.activeRemoteDeviceId ?? 'sesion').replace(/\D/g, '') || 'sesion'
+  const ts = new Date().toLocaleString()
+  try {
+    await appendChatHistory(hostTag, `[${ts}] ${sender}: ${text}`, prefStore.effectiveChatDir())
+  } catch {
+    // no interrumpir sesión si falla escritura de log
+  }
+}
+
 async function handleSelectMonitor(id: number): Promise<void> {
   selectedMonitorId.value = id
   try {
@@ -726,6 +891,22 @@ async function applyQuality(): Promise<void> {
         : qualityPreset.value === 'native'
           ? { maxWidth: 0, jpegQuality: 88 }
           : { maxWidth: 1920, jpegQuality: 86 }
+  const qPref =
+    qualityPreset.value === 'low'
+      ? 'speed'
+      : qualityPreset.value === 'balanced'
+        ? 'balanced'
+        : 'quality'
+  const vPref =
+    aspectMode.value === 'actual'
+      ? 'original'
+      : aspectMode.value === 'stretch'
+        ? 'stretch'
+        : 'best_fit'
+  prefStore.saveHostPrefs(store.activeRemoteDeviceId, {
+    qualityPreset: qPref,
+    viewMode: vPref,
+  })
   try {
     await setStreamQuality(settings.maxWidth, settings.jpegQuality, targetFps.value)
   } catch (err) {
@@ -1100,6 +1281,7 @@ function isMyMessage(msg: ChatMessage): boolean {
         dark
         class="toolbar-select"
         style="min-width: 74px"
+        @update:model-value="applyQuality"
       >
         <template #prepend>
           <q-icon name="aspect_ratio" size="14px" color="grey-4" />
@@ -1120,6 +1302,35 @@ function isMyMessage(msg: ChatMessage): boolean {
       </div>
 
       <div class="row items-center no-wrap q-gutter-x-xs">
+        <q-btn
+          flat
+          dense
+          :round="!isRecording"
+          :rounded="isRecording"
+          size="sm"
+          :color="isRecording ? 'negative' : 'grey-3'"
+          :icon="isRecording ? 'stop_circle' : 'fiber_manual_record'"
+          :label="isRecording ? recordingClock : undefined"
+          @click="toggleRecording"
+        >
+          <q-tooltip>
+            {{ isRecording ? 'Detener y guardar grabación (.webm)' : 'Grabar sesión (.webm)' }}
+          </q-tooltip>
+        </q-btn>
+
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="photo_camera"
+          aria-label="Capturar pantalla"
+          @click="takeScreenshot"
+        >
+          <q-tooltip>Capturar pantalla (.png)</q-tooltip>
+        </q-btn>
+
         <q-btn
           flat
           dense

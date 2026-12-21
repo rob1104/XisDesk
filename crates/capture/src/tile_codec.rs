@@ -48,6 +48,7 @@ pub struct TileEncoder {
     rgb_scratch: Vec<u8>,
     jpeg_scratch: Vec<u8>,
     repair_cursor: usize,
+    full_repair_remaining: usize,
 }
 
 impl TileEncoder {
@@ -60,6 +61,7 @@ impl TileEncoder {
         self.prev_hashes.clear();
         self.last_dims = (0, 0);
         self.repair_cursor = 0;
+        self.full_repair_remaining = 0;
     }
 
     /// Detecta qué tiles de `160×160` cambiaron respecto al frame anterior y devuelve
@@ -137,6 +139,11 @@ impl TileEncoder {
             self.repair_cursor = 0;
         }
         let send_all = force_full || dims_changed;
+        if send_all {
+            // Programar una segunda pasada progresiva suave tras cualquier cambio de monitor
+            // o keyframe completo para garantizar 0 cuadros negros si se perdió algún datagrama UDP.
+            self.full_repair_remaining = total_tiles;
+        }
 
         let canvas_w = width.min(u32::from(u16::MAX)) as u16;
         let canvas_h = height.min(u32::from(u16::MAX)) as u16;
@@ -166,10 +173,22 @@ impl TileEncoder {
             }
         }
 
-        // Si hubo actividad parcial (o en refresco suave), añadir hasta 2 tiles rotativos
-        // para auto-reparar cualquier datagrama UDP perdido en segundo plano.
-        if !send_all && !dirty_indices.is_empty() && total_tiles > 0 {
-            for _ in 0..2 {
+        // Auto-reparación progresiva:
+        // 1) Tras un cambio de monitor o keyframe completo (`full_repair_remaining > 0`),
+        //    recorre toda la pantalla suavemente (12 tiles/frame) incluso sin mover el ratón
+        //    para garantizar 0 cuadros negros por datagramas UDP perdidos.
+        // 2) En operación normal con actividad, repara 2 tiles rotativos por frame; en reposo envía 0.
+        if !send_all && total_tiles > 0 {
+            let repair_count = if self.full_repair_remaining > 0 {
+                let n = self.full_repair_remaining.min(12);
+                self.full_repair_remaining -= n;
+                n
+            } else if !dirty_indices.is_empty() {
+                2
+            } else {
+                0
+            };
+            for _ in 0..repair_count {
                 let ridx = self.repair_cursor % total_tiles;
                 self.repair_cursor = self.repair_cursor.wrapping_add(1);
                 let ty = ridx / cols;
@@ -426,7 +445,11 @@ mod tests {
         let initial = enc.encode_dirty_tiles(&frame, 0, 85, false)?;
         assert_eq!(initial.len(), 8);
 
-        // Frame idéntico: 0 tiles enviados.
+        // Segunda pasada automática de reparación (cubre los 8 tiles para eliminar cuadros negros).
+        let repair_pass = enc.encode_dirty_tiles(&frame, 0, 85, false)?;
+        assert_eq!(repair_pass.len(), 8);
+
+        // Frame idéntico tras completar la pasada de reparación: 0 tiles enviados.
         let idle = enc.encode_dirty_tiles(&frame, 0, 85, false)?;
         assert!(idle.is_empty());
 
