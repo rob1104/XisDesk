@@ -553,6 +553,7 @@ fn spawn_host_loops(
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
             let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
+            let target_fps = current.fps.clamp(5, 60);
             let prev_hash = last_hash;
             let periodic_idr = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
             let want_idr = kf_tx.swap(false, Ordering::SeqCst) || periodic_idr;
@@ -622,7 +623,7 @@ fn spawn_host_loops(
             }
 
             let target_interval =
-                Duration::from_millis((1000u64 / u64::from(current.fps.clamp(5, 60))).max(16));
+                Duration::from_millis((1000u64 / u64::from(target_fps)).max(16));
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
