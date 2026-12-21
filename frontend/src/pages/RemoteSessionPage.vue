@@ -72,6 +72,7 @@ const frameDataUrl = ref<string | null>(null)
 const remoteWidth = ref(0)
 const remoteHeight = ref(0)
 const frameCount = ref(0)
+const liveFps = ref(0)
 const videoStats = ref<VideoStats | null>(null)
 
 const unlisteners: UnlistenFn[] = []
@@ -82,6 +83,9 @@ let lastThumbnailCaptured = 0
 let renderLoopActive = false
 let pullInFlight = false
 let rafId: number | null = null
+let fpsFramesSinceTick = 0
+let fpsLastSample = performance.now()
+let lastMonitorRetry = 0
 
 const monitorOptions = computed(() => {
   if (monitors.value.length === 0) {
@@ -112,7 +116,7 @@ const aspectOptions = [
   { label: '16:9', value: 'ratio169' },
 ]
 
-const fpsOptions = [15, 24, 30]
+const fpsOptions = [15, 24, 30, 60]
 
 const imageClass = computed(() => {
   switch (aspectMode.value) {
@@ -261,10 +265,24 @@ function startVideoRenderLoop(): void {
   if (renderLoopActive) return
   renderLoopActive = true
   let lastKfRetry = performance.now()
+  fpsLastSample = performance.now()
+  fpsFramesSinceTick = 0
+  lastMonitorRetry = 0
   const tick = () => {
     if (!renderLoopActive) return
-    if (!hasH264Frame.value && performance.now() - lastKfRetry >= 1500) {
-      lastKfRetry = performance.now()
+    const now = performance.now()
+    if (now - fpsLastSample >= 1000) {
+      liveFps.value = Math.round((fpsFramesSinceTick * 1000) / (now - fpsLastSample))
+      fpsFramesSinceTick = 0
+      fpsLastSample = now
+    }
+    // Si aún no llegan los monitores (2 pantallas / Todas), reintentar cada 2 s hasta recibirlos.
+    if (monitors.value.length === 0 && now - lastMonitorRetry >= 2000) {
+      lastMonitorRetry = now
+      void requestRemoteMonitors().catch(() => {})
+    }
+    if (!hasH264Frame.value && !frameDataUrl.value && now - lastKfRetry >= 1500) {
+      lastKfRetry = now
       void requestRemoteKeyframe().catch(() => {})
       void getVideoStats()
         .then((st) => {
@@ -299,6 +317,7 @@ function startVideoRenderLoop(): void {
           remoteWidth.value = w
           remoteHeight.value = h
           frameCount.value += 1
+          fpsFramesSinceTick += 1
 
           const canvas = canvasEl.value
           if (!canvas) return
@@ -333,6 +352,31 @@ onMounted(async () => {
 
   // Arrancar el bucle de video de inmediato antes de cualquier await de listeners secundarios.
   startVideoRenderLoop()
+
+  // Registrar primero los listeners de monitores y video antes de solicitar la lista al host.
+  unlisteners.push(
+    await listenRemoteMonitors((list) => {
+      monitors.value = list
+      const primary = list.find((m) => m.is_primary)
+      if (primary && !list.some((m) => m.id === selectedMonitorId.value)) {
+        selectedMonitorId.value = primary.id
+      }
+    }),
+  )
+  unlisteners.push(
+    await listenRemoteFrame((payload) => {
+      // Respaldo para hosts antiguos o fallback automático en JPEG HD.
+      if (hasH264Frame.value) return
+      const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
+      remoteWidth.value = payload.width
+      remoteHeight.value = payload.height
+      frameDataUrl.value = url
+      frameCount.value += 1
+      fpsFramesSinceTick += 1
+      captureThumbnail(url)
+    }),
+  )
+
   void requestRemoteMonitors().catch(() => {})
   void requestRemoteKeyframe().catch(() => {})
 
@@ -375,27 +419,6 @@ onMounted(async () => {
     console.warn('No se pudo registrar onDragDropEvent:', err)
   }
 
-  unlisteners.push(
-    await listenRemoteFrame((payload) => {
-      // Respaldo para hosts antiguos o fallback automático en JPEG HD.
-      if (hasH264Frame.value) return
-      const url = `data:image/jpeg;base64,${payload.jpeg_base64}`
-      remoteWidth.value = payload.width
-      remoteHeight.value = payload.height
-      frameDataUrl.value = url
-      frameCount.value += 1
-      captureThumbnail(url)
-    }),
-  )
-  unlisteners.push(
-    await listenRemoteMonitors((list) => {
-      monitors.value = list
-      const primary = list.find((m) => m.is_primary)
-      if (primary && !list.some((m) => m.id === selectedMonitorId.value)) {
-        selectedMonitorId.value = primary.id
-      }
-    }),
-  )
   unlisteners.push(
     await listenRemoteClipboard((payload) => {
       if (!clipboardEnabled.value) return
@@ -691,6 +714,19 @@ function isMyMessage(msg: ChatMessage): boolean {
         </template>
       </q-select>
 
+      <q-btn
+        flat
+        dense
+        round
+        size="xs"
+        color="grey-4"
+        icon="refresh"
+        class="q-mr-xs"
+        @click="requestRemoteMonitors()"
+      >
+        <q-tooltip>Detectar monitores remotos</q-tooltip>
+      </q-btn>
+
       <q-separator vertical dark inset class="q-mx-xs" />
 
       <q-select
@@ -743,8 +779,11 @@ function isMyMessage(msg: ChatMessage): boolean {
 
       <q-space />
 
-      <span v-if="remoteWidth > 0" class="text-caption text-grey-5 q-mr-sm gt-xs">
-        {{ remoteWidth }}×{{ remoteHeight }} · #{{ frameCount }}
+      <span v-if="remoteWidth > 0" class="text-caption text-grey-4 q-mr-sm gt-xs">
+        {{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·
+        <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
+          {{ hasH264Frame ? 'H.264' : 'JPEG' }}
+        </span>
       </span>
 
       <q-btn

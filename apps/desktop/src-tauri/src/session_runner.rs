@@ -43,12 +43,10 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_millis(2_500);
 const UDP_FILE_CHUNK_SIZE: usize = 48_000; // Binario crudo sin expansión JSON
 const FILE_BIN_HEADER_LEN: usize = 25; // [tag:1][transfer_id:16][offset:8]
 
-/// Último frame `RGBA8` decodificado en el cliente (listo para enviarse en binario al `<canvas>`).
+/// Último frame `RGBA8` decodificado en el cliente en formato IPC listo `[width:4 LE][height:4 LE][rgba...]`.
 #[derive(Debug, Clone)]
 pub struct LatestRgbaFrame {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub ipc_packet: Vec<u8>,
 }
 
 /// Estadísticas en vivo del flujo H.264 para diagnóstico inmediato en pantalla.
@@ -545,13 +543,21 @@ fn spawn_host_loops(
     let monitors_cache = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
     let keyframe_requested = Arc::new(AtomicBool::new(true));
 
-    // Enviar lista inicial de monitores al controlador.
+    // Enviar lista inicial de monitores al controlador (y repetir a los 600 ms por si aún estaba montando).
     let relay_mon = relay.clone();
     let cache_init = monitors_cache.clone();
+    let stop_mon = stop_flag.clone();
     tokio::spawn(async move {
         let list = send_monitor_list(&relay_mon).await;
         if let Ok(mut g) = cache_init.lock() {
             *g = list;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if !stop_mon.load(Ordering::SeqCst) {
+            let list = send_monitor_list(&relay_mon).await;
+            if let Ok(mut g) = cache_init.lock() {
+                *g = list;
+            }
         }
     });
 
@@ -731,10 +737,9 @@ fn spawn_host_loops(
             }
 
             let target_interval = if sent_keyframe {
-                // Dar 35 ms de respiro tras un IDR para que todos sus chunks lleguen antes del siguiente P-frame.
-                Duration::from_millis((1000u64 / u64::from(target_fps)).max(35))
-            } else {
                 Duration::from_millis((1000u64 / u64::from(target_fps)).max(16))
+            } else {
+                Duration::from_millis((1000u64 / u64::from(target_fps)).max(10))
             };
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
@@ -874,16 +879,55 @@ fn spawn_controller_loop(
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut reassembler = EncodedFrameReassembler::new();
         let mut jpeg_reassembler = VideoFrameReassembler::new();
-        let mut decoder_opt = match OpenH264Decoder::new() {
-            Ok(dec) => Some(dec),
-            Err(err) => {
-                if let Ok(mut st) = video_stats.lock() {
-                    st.last_error = err.to_string();
-                }
-                None
-            }
-        };
         let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
+        let need_kf_flag = Arc::new(AtomicBool::new(false));
+
+        // Hilo dedicado de decodificación H.264 para que el bucle UDP (`recv_opaque`)
+        // jamás se bloquee 20-40 ms mientras OpenH264 decodifica y convierte YUV -> RGBA.
+        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<EncodedVideoPacket>(4);
+        let stop_dec = stop_flag.clone();
+        let rgba_dec = latest_rgba.clone();
+        let stats_dec = video_stats.clone();
+        let need_kf_dec = need_kf_flag.clone();
+        std::thread::spawn(move || {
+            let mut decoder = match OpenH264Decoder::new() {
+                Ok(dec) => dec,
+                Err(err) => {
+                    if let Ok(mut st) = stats_dec.lock() {
+                        st.last_error = err.to_string();
+                    }
+                    return;
+                }
+            };
+            while !stop_dec.load(Ordering::SeqCst) {
+                let Ok(pkt) = dec_rx.recv() else {
+                    break;
+                };
+                match decoder.decode_to_ipc_packet(&pkt.payload, pkt.is_keyframe) {
+                    Ok(Some((_w, _h, ipc_packet))) => {
+                        if let Ok(mut st) = stats_dec.lock() {
+                            st.frames_decoded += 1;
+                            st.last_error.clear();
+                        }
+                        if let Ok(mut g) = rgba_dec.lock() {
+                            *g = Some(LatestRgbaFrame { ipc_packet });
+                        }
+                    }
+                    Ok(None) => {
+                        if !decoder.has_keyframe() {
+                            need_kf_dec.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "error decodificando H.264, pidiendo IDR");
+                        if let Ok(mut st) = stats_dec.lock() {
+                            st.last_error = err.to_string();
+                        }
+                        need_kf_dec.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
 
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
@@ -907,6 +951,12 @@ fn spawn_controller_loop(
             tokio::time::sleep(Duration::from_millis(450)).await;
             if stop_kf_warmup.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Ok(req) = encode_tagged_json(
+                RELAY_MSG_SESSION_CONTROL,
+                &SessionControlCommand::RequestMonitors,
+            ) {
+                let _ = relay_kf_warmup.send_opaque(&req).await;
             }
             if let Ok(kf) = encode_tagged_json(
                 RELAY_MSG_SESSION_CONTROL,
@@ -938,7 +988,19 @@ fn spawn_controller_loop(
         });
 
         while !stop_flag.load(Ordering::SeqCst) {
-            match relay.recv_opaque(Duration::from_millis(500)).await {
+            if need_kf_flag.swap(false, Ordering::SeqCst)
+                && last_kf_req.elapsed() >= Duration::from_millis(500)
+            {
+                last_kf_req = std::time::Instant::now();
+                if let Ok(kf) = encode_tagged_json(
+                    RELAY_MSG_SESSION_CONTROL,
+                    &SessionControlCommand::RequestKeyframe,
+                ) {
+                    let _ = relay.send_opaque(&kf).await;
+                }
+            }
+
+            match relay.recv_opaque(Duration::from_millis(250)).await {
                 Ok(packet) => {
                     if packet.is_empty() {
                         continue;
@@ -968,56 +1030,9 @@ fn spawn_controller_loop(
                                 }
                             }
                             if let Some(encoded_pkt) = res.completed {
-                                if let Some(mut decoder) = decoder_opt.take() {
-                                    let is_kf = encoded_pkt.is_keyframe;
-                                    let ts_us = encoded_pkt.timestamp_ms * 1_000;
-                                    let payload = encoded_pkt.payload;
-                                    let decoded_res = tokio::task::spawn_blocking(move || {
-                                        let out = decoder.decode_to_rgba(&payload, is_kf, ts_us);
-                                        (decoder, out)
-                                    })
-                                    .await;
-
-                                    if let Ok((dec_back, out)) = decoded_res {
-                                        let need_kf =
-                                            matches!(out, Err(_)) || !dec_back.has_keyframe();
-                                        match out {
-                                            Ok(Some(rgba_frame)) => {
-                                                if let Ok(mut st) = video_stats.lock() {
-                                                    st.frames_decoded += 1;
-                                                    st.last_error.clear();
-                                                }
-                                                if let Ok(mut g) = latest_rgba.lock() {
-                                                    *g = Some(LatestRgbaFrame {
-                                                        width: rgba_frame.width,
-                                                        height: rgba_frame.height,
-                                                        rgba: rgba_frame.data,
-                                                    });
-                                                }
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                tracing::warn!(error = %err, "error decodificando H.264, pidiendo IDR");
-                                                if let Ok(mut st) = video_stats.lock() {
-                                                    st.last_error = err.to_string();
-                                                }
-                                            }
-                                        }
-                                        decoder_opt = Some(dec_back);
-                                        if need_kf
-                                            && last_kf_req.elapsed() >= Duration::from_millis(500)
-                                        {
-                                            last_kf_req = std::time::Instant::now();
-                                            if let Ok(kf) = encode_tagged_json(
-                                                RELAY_MSG_SESSION_CONTROL,
-                                                &SessionControlCommand::RequestKeyframe,
-                                            ) {
-                                                let _ = relay.send_opaque(&kf).await;
-                                            }
-                                        }
-                                    } else {
-                                        decoder_opt = OpenH264Decoder::new().ok();
-                                    }
+                                if dec_tx.try_send(encoded_pkt).is_err() {
+                                    // Si el decodificador va saturado, pedir IDR limpio en vez de acumular latencia.
+                                    need_kf_flag.store(true, Ordering::SeqCst);
                                 }
                             }
                         }

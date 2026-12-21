@@ -711,14 +711,10 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
             .as_ref()
             .and_then(|session| session.latest_rgba.lock().ok().and_then(|mut g| g.take()))
     };
-    let Some(frame) = frame_opt else {
-        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
-    };
-    let mut out = Vec::with_capacity(8 + frame.rgba.len());
-    out.extend_from_slice(&frame.width.to_le_bytes());
-    out.extend_from_slice(&frame.height.to_le_bytes());
-    out.extend_from_slice(&frame.rgba);
-    Ok(tauri::ipc::Response::new(out))
+    match frame_opt {
+        Some(frame) => Ok(tauri::ipc::Response::new(frame.ipc_packet)),
+        None => Ok(tauri::ipc::Response::new(Vec::<u8>::new())),
+    }
 }
 
 #[tauri::command]

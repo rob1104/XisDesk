@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -13,11 +13,20 @@ use xisdesk_capture::{
 
 /// Captura de pantalla nativa para Windows 10/11 con soporte real de múltiples monitores
 /// y modo virtual "Todas las pantallas" (`ALL_MONITORS_ID`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowsDxgiCapture {
     selected_monitor: u32,
     /// Buffer reutilizable para evitar asignar varios MB en cada frame.
     scratch_buf: Vec<u8>,
+    /// Caché de monitores para no invocar `EnumDisplayMonitors` 60 veces por segundo.
+    cached_monitors: Vec<MonitorInfo>,
+    last_monitor_refresh: Option<Instant>,
+}
+
+impl Default for WindowsDxgiCapture {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowsDxgiCapture {
@@ -25,6 +34,8 @@ impl WindowsDxgiCapture {
         Self {
             selected_monitor: 0,
             scratch_buf: Vec::new(),
+            cached_monitors: Vec::new(),
+            last_monitor_refresh: None,
         }
     }
 
@@ -34,6 +45,18 @@ impl WindowsDxgiCapture {
 
     pub fn selected_monitor(&self) -> u32 {
         self.selected_monitor
+    }
+
+    fn get_monitors_cached(&mut self) -> &[MonitorInfo] {
+        let stale = self
+            .last_monitor_refresh
+            .map(|t| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if stale || self.cached_monitors.is_empty() {
+            self.cached_monitors = build_monitor_list();
+            self.last_monitor_refresh = Some(Instant::now());
+        }
+        &self.cached_monitors
     }
 }
 
@@ -124,8 +147,13 @@ impl CaptureBackend for WindowsDxgiCapture {
     }
 
     fn select_monitor(&mut self, monitor_id: u32) -> xisdesk_capture::Result<()> {
+        if self.selected_monitor == monitor_id && !self.cached_monitors.is_empty() {
+            return Ok(());
+        }
         let monitors = self.list_monitors()?;
-        if monitors.iter().any(|m| m.id == monitor_id) {
+        self.cached_monitors = monitors;
+        self.last_monitor_refresh = Some(Instant::now());
+        if self.cached_monitors.iter().any(|m| m.id == monitor_id) {
             self.selected_monitor = monitor_id;
             Ok(())
         } else {
@@ -134,11 +162,13 @@ impl CaptureBackend for WindowsDxgiCapture {
     }
 
     fn capture_frame(&mut self) -> xisdesk_capture::Result<RawFrame> {
-        let monitors = build_monitor_list();
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.id == self.selected_monitor)
-            .ok_or(CaptureError::MonitorNotFound(self.selected_monitor))?;
+        let selected = self.selected_monitor;
+        let monitor = self
+            .get_monitors_cached()
+            .iter()
+            .find(|m| m.id == selected)
+            .cloned()
+            .ok_or(CaptureError::MonitorNotFound(selected))?;
 
         let width = monitor.width as i32;
         let height = monitor.height as i32;

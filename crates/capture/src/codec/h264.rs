@@ -3,10 +3,10 @@
 
 use openh264::decoder::Decoder;
 use openh264::encoder::{Encoder, EncoderConfig, FrameType, RateControlMode, UsageType};
-use openh264::formats::{YUVBuffer, YUVSource};
+use openh264::formats::{YUVSlices, YUVSource};
 use openh264::OpenH264API;
 
-use crate::codec::raw_to_i420;
+use crate::codec::raw_to_i420_into;
 use crate::{
     CaptureError, EncodedFrame, EncodedFrameHeader, PixelFormat, RawFrame, Result, VideoCodec,
 };
@@ -37,6 +37,8 @@ pub struct OpenH264Encoder {
     settings: H264EncoderSettings,
     seq: u64,
     force_next_keyframe: bool,
+    /// Buffer I420 contiguo reutilizado entre frames (cero alocaciones de 3+ MB por frame).
+    i420_buf: Vec<u8>,
 }
 
 impl OpenH264Encoder {
@@ -47,6 +49,7 @@ impl OpenH264Encoder {
             settings,
             seq: 0,
             force_next_keyframe: true,
+            i420_buf: Vec::new(),
         }
     }
 
@@ -91,9 +94,9 @@ impl OpenH264Encoder {
         Ok(())
     }
 
-    /// Convierte `RawFrame` (`BGRA8`/`RGBA8`) a `I420` y lo codifica en un bitstream H.264 Annex-B.
+    /// Convierte `RawFrame` (`BGRA8`/`RGBA8`) a `I420` (buffer reutilizado) y lo codifica en H.264 Annex-B.
     pub fn encode_frame(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
-        let (tw, th, y, u, v) = raw_to_i420(frame, self.settings.max_width);
+        let (tw, th) = raw_to_i420_into(frame, self.settings.max_width, &mut self.i420_buf);
         self.ensure_encoder(tw, th)?;
 
         let encoder = self
@@ -106,10 +109,19 @@ impl OpenH264Encoder {
             self.force_next_keyframe = false;
         }
 
-        let yuv = YUVBuffer::from_vec(
-            y.into_iter().chain(u).chain(v).collect(),
-            tw as usize,
-            th as usize,
+        let w_us = tw as usize;
+        let h_us = th as usize;
+        let y_len = w_us * h_us;
+        let uv_w = w_us / 2;
+        let uv_len = y_len / 4;
+        let yuv = YUVSlices::new(
+            (
+                &self.i420_buf[..y_len],
+                &self.i420_buf[y_len..y_len + uv_len],
+                &self.i420_buf[y_len + uv_len..y_len + uv_len * 2],
+            ),
+            (w_us, h_us),
+            (w_us, uv_w, uv_w),
         );
 
         let bitstream = encoder
@@ -157,14 +169,13 @@ impl OpenH264Decoder {
         self.has_keyframe
     }
 
-    /// Decodifica un payload Annex-B H.264. Devuelve `Ok(Some(RawFrame RGBA8))` cuando produce imagen,
-    /// o `Ok(None)` si aún necesita más datos o espera el primer IDR.
-    pub fn decode_to_rgba(
+    /// Decodifica un payload Annex-B H.264 directamente a un paquete IPC binario
+    /// `[width:4 LE][height:4 LE][rgba...]` evitando una copia extra de 8 MB al entregarlo al frontend.
+    pub fn decode_to_ipc_packet(
         &mut self,
         payload: &[u8],
         is_keyframe: bool,
-        timestamp_us: u64,
-    ) -> Result<Option<RawFrame>> {
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         if payload.is_empty() {
             return Ok(None);
         }
@@ -178,7 +189,6 @@ impl OpenH264Decoder {
         let maybe_yuv = match self.decoder.decode(payload) {
             Ok(yuv) => yuv,
             Err(e) => {
-                // Si falla un frame, exigir un nuevo IDR para evitar pantalla congelada o negra.
                 self.has_keyframe = false;
                 return Err(CaptureError::Codec(format!(
                     "error decodificando H.264: {e}"
@@ -194,17 +204,34 @@ impl OpenH264Decoder {
         if w == 0 || h == 0 {
             return Ok(None);
         }
-        let mut rgba = vec![0u8; w * h * 4];
-        yuv.write_rgba8(&mut rgba);
+        let w32 = w as u32;
+        let h32 = h as u32;
+        let mut packet = vec![0u8; 8 + w * h * 4];
+        packet[0..4].copy_from_slice(&w32.to_le_bytes());
+        packet[4..8].copy_from_slice(&h32.to_le_bytes());
+        yuv.write_rgba8(&mut packet[8..]);
+        Ok(Some((w32, h32, packet)))
+    }
 
+    /// Decodifica un payload Annex-B H.264. Devuelve `Ok(Some(RawFrame RGBA8))` cuando produce imagen,
+    /// o `Ok(None)` si aún necesita más datos o espera el primer IDR.
+    pub fn decode_to_rgba(
+        &mut self,
+        payload: &[u8],
+        is_keyframe: bool,
+        timestamp_us: u64,
+    ) -> Result<Option<RawFrame>> {
+        let Some((w, h, packet)) = self.decode_to_ipc_packet(payload, is_keyframe)? else {
+            return Ok(None);
+        };
         Ok(Some(RawFrame {
             monitor_id: 0,
-            width: w as u32,
-            height: h as u32,
-            stride: w * 4,
+            width: w,
+            height: h,
+            stride: (w as usize) * 4,
             format: PixelFormat::Rgba8,
             timestamp_us,
-            data: rgba,
+            data: packet[8..].to_vec(),
         }))
     }
 }
