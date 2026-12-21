@@ -62,3 +62,15 @@ impl InputBackend for WindowsSendInput {
         ))
     }
 }
+
+pub fn get_clipboard_sequence_number() -> u32 {
+    0
+}
+
+pub fn get_clipboard_files() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+pub fn set_clipboard_files(_paths: &[std::path::PathBuf]) -> Result<(), String> {
+    Ok(())
+}

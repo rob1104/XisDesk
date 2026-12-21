@@ -29,7 +29,10 @@ use xisdesk_capture::{
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
 use xisdesk_network::RelayClient;
-use xisdesk_platform_windows::{WindowsDxgiCapture, WindowsSendInput};
+use xisdesk_platform_windows::{
+    get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files, WindowsDxgiCapture,
+    WindowsSendInput,
+};
 use xisdesk_protocol::{ChatMessage, PeerRole};
 use xisdesk_security::sha256_hex;
 
@@ -188,10 +191,35 @@ fn handle_incoming_file_bin_chunk(
     }
 }
 
+const CLIPBOARD_FILE_PREFIX: &str = "__clip__/";
+const MAX_CLIPBOARD_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB por archivo copiado
+
+fn save_clipboard_cached_file(
+    app: &AppHandle,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let safe_rel = sanitize_relative_path(file_name).map_err(|e| e.to_string())?;
+    let base_dir = app
+        .path()
+        .app_cache_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .or_else(|_| app.path().download_dir())
+        .map_err(|e| format!("no se pudo resolver carpeta caché de portapapeles: {e}"))?
+        .join("clipboard_cache");
+    let target = base_dir.join(safe_rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
 fn handle_incoming_file_msg(
     app: &AppHandle,
     pending: &mut HashMap<Uuid, PendingFile>,
     msg: FileTransferMessage,
+    last_clip_hash: &Arc<Mutex<String>>,
 ) {
     match msg {
         FileTransferMessage::Offer {
@@ -209,11 +237,15 @@ fn handle_incoming_file_msg(
                     receiver,
                 },
             );
+            let display_name = relative_path
+                .strip_prefix(CLIPBOARD_FILE_PREFIX)
+                .unwrap_or(&relative_path)
+                .to_string();
             let _ = app.emit(
                 "file-transfer-progress",
                 FileTransferProgressEvent {
                     transfer_id: transfer_id.to_string(),
-                    file_name: relative_path,
+                    file_name: display_name,
                     direction: "receive".to_string(),
                     bytes_transferred: 0,
                     total_bytes,
@@ -230,11 +262,16 @@ fn handle_incoming_file_msg(
         } => {
             if let Some(entry) = pending.get_mut(&transfer_id) {
                 if let Ok(progress) = entry.receiver.push_chunk(offset, &data) {
+                    let display_name = entry
+                        .relative_path
+                        .strip_prefix(CLIPBOARD_FILE_PREFIX)
+                        .unwrap_or(&entry.relative_path)
+                        .to_string();
                     let _ = app.emit(
                         "file-transfer-progress",
                         FileTransferProgressEvent {
                             transfer_id: transfer_id.to_string(),
-                            file_name: entry.relative_path.clone(),
+                            file_name: display_name,
                             direction: "receive".to_string(),
                             bytes_transferred: progress.bytes_transferred,
                             total_bytes: progress.total_bytes,
@@ -249,24 +286,58 @@ fn handle_incoming_file_msg(
         FileTransferMessage::Complete { transfer_id, .. } => {
             if let Some(entry) = pending.remove(&transfer_id) {
                 let total = entry.receiver.expected_bytes;
-                match entry
+                let is_clip_file = entry.relative_path.starts_with(CLIPBOARD_FILE_PREFIX);
+                let real_name = entry
+                    .relative_path
+                    .strip_prefix(CLIPBOARD_FILE_PREFIX)
+                    .unwrap_or(&entry.relative_path)
+                    .to_string();
+
+                let save_result = entry
                     .receiver
                     .finalize_and_verify()
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| save_received_file(app, &entry.relative_path, &bytes))
-                {
+                    .and_then(|bytes| {
+                        if is_clip_file {
+                            save_clipboard_cached_file(app, &real_name, &bytes)
+                        } else {
+                            save_received_file(app, &real_name, &bytes)
+                        }
+                    });
+
+                match save_result {
                     Ok(saved_path) => {
+                        if is_clip_file {
+                            // Registrar en el portapapeles nativo de Windows (`CF_HDROP`) para pegar con Ctrl+V
+                            // directamente en cualquier carpeta o Escritorio.
+                            let path_hash = sha256_hex(
+                                format!("file:{}", saved_path.to_string_lossy()).as_bytes(),
+                            );
+                            if let Ok(mut g) = last_clip_hash.lock() {
+                                *g = path_hash;
+                            }
+                            let p_clone = saved_path.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(err) = set_clipboard_files(&[p_clone]) {
+                                    tracing::warn!(error = %err, "no se pudo escribir archivo en portapapeles CF_HDROP");
+                                }
+                            });
+                        }
                         let _ = app.emit(
                             "file-transfer-progress",
                             FileTransferProgressEvent {
                                 transfer_id: transfer_id.to_string(),
-                                file_name: entry.relative_path,
+                                file_name: real_name,
                                 direction: "receive".to_string(),
                                 bytes_transferred: total,
                                 total_bytes: total,
                                 percent: 100.0,
                                 status: "completed".to_string(),
-                                detail: Some(saved_path.display().to_string()),
+                                detail: Some(if is_clip_file {
+                                    "Listo para pegar (Ctrl+V)".to_string()
+                                } else {
+                                    saved_path.display().to_string()
+                                }),
                             },
                         );
                     }
@@ -275,7 +346,7 @@ fn handle_incoming_file_msg(
                             "file-transfer-progress",
                             FileTransferProgressEvent {
                                 transfer_id: transfer_id.to_string(),
-                                file_name: entry.relative_path,
+                                file_name: real_name,
                                 direction: "receive".to_string(),
                                 bytes_transferred: 0,
                                 total_bytes: total,
@@ -312,21 +383,38 @@ fn handle_incoming_file_msg(
     }
 }
 
+enum LocalClipboardItem {
+    Text(String),
+    Files(Vec<PathBuf>),
+}
+
 fn spawn_clipboard_watcher(
+    app: AppHandle,
     relay: Arc<RelayClient>,
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_hash: Arc<Mutex<String>>,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LocalClipboardItem>();
 
-    // Hilo bloqueante dedicado que mantiene vivo el handle nativo de `arboard::Clipboard`.
+    // Hilo bloqueante dedicado que vigila tanto texto (`arboard`) como archivos (`CF_HDROP` en Windows)
+    // usando `GetClipboardSequenceNumber()` para no competir por `OpenClipboard` con otras apps.
     let stop_thread = stop_flag.clone();
     let enabled_thread = clipboard_enabled.clone();
     let hash_thread = last_hash.clone();
     std::thread::spawn(move || {
-        let mut cb_opt = arboard::Clipboard::new().ok();
-        if let Some(ref mut cb) = cb_opt {
+        let mut last_seq = get_clipboard_sequence_number();
+        let initial_files = get_clipboard_files();
+        if !initial_files.is_empty() {
+            let joined = initial_files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("|");
+            if let Ok(mut g) = hash_thread.lock() {
+                *g = sha256_hex(format!("file:{joined}").as_bytes());
+            }
+        } else if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(initial) = cb.get_text() {
                 if let Ok(mut g) = hash_thread.lock() {
                     *g = sha256_hex(initial.as_bytes());
@@ -335,51 +423,102 @@ fn spawn_clipboard_watcher(
         }
 
         while !stop_thread.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(220));
             if !enabled_thread.load(Ordering::SeqCst) {
                 continue;
             }
-            if cb_opt.is_none() {
-                cb_opt = arboard::Clipboard::new().ok();
+            let seq = get_clipboard_sequence_number();
+            if seq != 0 && seq == last_seq {
                 continue;
             }
-            let Some(ref mut cb) = cb_opt else {
-                continue;
-            };
-            match cb.get_text() {
-                Ok(text) => {
-                    if text.is_empty() || text.len() > 50_000 {
-                        continue;
-                    }
-                    let h = sha256_hex(text.as_bytes());
-                    let changed = if let Ok(mut g) = hash_thread.lock() {
-                        if *g != h {
-                            *g = h;
-                            true
-                        } else {
-                            false
-                        }
+            last_seq = seq;
+
+            // 1. Verificar primero si el usuario copió archivo(s) en el Explorador de Windows (`CF_HDROP`).
+            let files = get_clipboard_files();
+            if !files.is_empty() {
+                let joined = files
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let h = sha256_hex(format!("file:{joined}").as_bytes());
+                let changed = if let Ok(mut g) = hash_thread.lock() {
+                    if *g != h {
+                        *g = h;
+                        true
                     } else {
                         false
-                    };
-                    if changed && tx.send(text).is_err() {
+                    }
+                } else {
+                    false
+                };
+                if changed && tx.send(LocalClipboardItem::Files(files)).is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            // 2. Si no hay archivos, leer texto con reintento breve.
+            for _ in 0..3 {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(text) = cb.get_text() {
+                        if !text.is_empty() && text.len() <= 500_000 {
+                            let h = sha256_hex(text.as_bytes());
+                            let changed = if let Ok(mut g) = hash_thread.lock() {
+                                if *g != h {
+                                    *g = h;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if changed && tx.send(LocalClipboardItem::Text(text)).is_err() {
+                                return;
+                            }
+                        }
                         break;
                     }
                 }
-                Err(_) => {
-                    // En Windows el portapapeles puede estar ocupado brevemente por otra app.
-                }
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
     });
 
     tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
+        while let Some(item) = rx.recv().await {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            if let Err(err) = send_clipboard_via_relay(&relay, text).await {
-                tracing::warn!(error = %err, "error enviando portapapeles por relay");
+            match item {
+                LocalClipboardItem::Text(text) => {
+                    if let Err(err) = send_clipboard_via_relay(&relay, text).await {
+                        tracing::warn!(error = %err, "error enviando texto de portapapeles");
+                    }
+                }
+                LocalClipboardItem::Files(paths) => {
+                    for path in paths.into_iter().take(10) {
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_CLIPBOARD_FILE_BYTES {
+                            continue;
+                        }
+                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let Ok(bytes) = std::fs::read(&path) else {
+                            continue;
+                        };
+                        let clip_name = format!("{CLIPBOARD_FILE_PREFIX}{name}");
+                        if let Err(err) =
+                            send_file_bytes_via_relay(&app, &relay, clip_name, bytes).await
+                        {
+                            tracing::warn!(error = %err, "error enviando archivo de portapapeles");
+                        }
+                    }
+                }
             }
         }
     });
@@ -400,8 +539,13 @@ fn apply_remote_clipboard(
     }
     let text_for_os = clip.text.clone();
     tokio::task::spawn_blocking(move || {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(text_for_os);
+        for _ in 0..5 {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if cb.set_text(text_for_os.clone()).is_ok() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
     });
     let _ = app.emit("remote-clipboard", clip);
@@ -449,6 +593,7 @@ pub async fn start_relay_session(
     );
 
     spawn_clipboard_watcher(
+        app.clone(),
         relay.clone(),
         stop_flag.clone(),
         clipboard_enabled.clone(),
@@ -701,7 +846,12 @@ fn spawn_host_loops(
                             if let Ok(msg) =
                                 serde_json::from_slice::<FileTransferMessage>(&packet[1..])
                             {
-                                handle_incoming_file_msg(&app_rx, &mut pending_files, msg);
+                                handle_incoming_file_msg(
+                                    &app_rx,
+                                    &mut pending_files,
+                                    msg,
+                                    &last_clip_hash,
+                                );
                             }
                         }
                         RELAY_MSG_FILE_BIN_CHUNK => {
@@ -873,7 +1023,12 @@ fn spawn_controller_loop(
                             if let Ok(msg) =
                                 serde_json::from_slice::<FileTransferMessage>(&packet[1..])
                             {
-                                handle_incoming_file_msg(&app, &mut pending_files, msg);
+                                handle_incoming_file_msg(
+                                    &app,
+                                    &mut pending_files,
+                                    msg,
+                                    &last_clip_hash,
+                                );
                             }
                         }
                         RELAY_MSG_FILE_BIN_CHUNK => {

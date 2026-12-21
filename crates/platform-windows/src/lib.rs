@@ -12,14 +12,21 @@
 #[cfg(not(windows))]
 mod non_windows;
 #[cfg(not(windows))]
-pub use non_windows::{WindowsDxgiCapture, WindowsSendInput};
+pub use non_windows::{
+    get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files, WindowsDxgiCapture,
+    WindowsSendInput,
+};
 
 #[cfg(windows)]
 mod win_capture;
 #[cfg(windows)]
+mod win_clipboard;
+#[cfg(windows)]
 mod win_input;
 #[cfg(windows)]
 pub use win_capture::WindowsDxgiCapture;
+#[cfg(windows)]
+pub use win_clipboard::{get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files};
 #[cfg(windows)]
 pub use win_input::WindowsSendInput;
 
