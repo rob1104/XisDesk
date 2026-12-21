@@ -435,6 +435,67 @@ export async function listenRemoteChat(
   return listen<ChatMessage>('remote-chat', (event) => handler(event.payload))
 }
 
+export interface InstallStatus {
+  is_portable: boolean
+  minimize_to_tray: boolean
+}
+
+export async function checkDevicesPresence(
+  deviceIds: string[],
+  signalingUrl?: string,
+): Promise<Record<string, boolean>> {
+  return invoke<Record<string, boolean>>('check_devices_presence', {
+    signalingUrl: signalingUrl ?? null,
+    deviceIds,
+  })
+}
+
+export async function moveWindowNextMonitor(): Promise<void> {
+  return invoke<void>('move_window_next_monitor')
+}
+
+export async function getInstallStatus(): Promise<InstallStatus> {
+  return invoke<InstallStatus>('get_install_status')
+}
+
+export async function setMinimizeToTray(enabled: boolean): Promise<void> {
+  return invoke<void>('set_minimize_to_tray', { enabled })
+}
+
+export async function installFromServer(identityUrl?: string): Promise<void> {
+  return invoke<void>('install_from_server', { identityUrl: identityUrl ?? null })
+}
+
+export function formatFriendlyConnectionError(raw: string): string {
+  const lower = (raw || '').toLowerCase()
+  if (lower.includes('no está en línea') || lower.includes('offline') || lower.includes('no encontrado')) {
+    return 'El equipo remoto no está conectado en este momento.'
+  }
+  if (lower.includes('contraseña') || lower.includes('password')) {
+    return 'La contraseña de acceso desatendido no es correcta.'
+  }
+  if (lower.includes('rechaz') || lower.includes('rejected')) {
+    return 'La solicitud fue rechazada en el equipo remoto.'
+  }
+  if (lower.includes('no permite conexiones interactivas')) {
+    return 'Este equipo solo acepta conexiones mediante contraseña desatendida.'
+  }
+  if (lower.includes('señalización') || lower.includes('signaling')) {
+    return 'Sin conexión con el servidor central. Verifica tu red e intenta nuevamente.'
+  }
+  if (lower.includes('timeout') || lower.includes('tiempo de espera')) {
+    return 'El equipo remoto no respondió a tiempo. Intenta nuevamente.'
+  }
+  if (lower.includes('10061') || lower.includes('refused') || lower.includes('denegó')) {
+    return 'No se pudo establecer comunicación con el servidor XisDesk.'
+  }
+  if (lower.includes('no hay sesión remota activa')) {
+    return 'La sesión remota ya no está activa.'
+  }
+  const clean = raw.replace(/^Error:\s*/i, '').trim()
+  return clean || 'No se pudo completar la conexión con el equipo remoto.'
+}
+
 export async function fileToBase64(file: File): Promise<string> {
   const buf = await file.arrayBuffer()
   const bytes = new Uint8Array(buf)

@@ -8,14 +8,19 @@ import { useAppStore } from '../stores/appStore'
 import {
   disconnectSession,
   fileToBase64,
+  formatFriendlyConnectionError,
   getVideoStats,
   listenRemoteChat,
   listenRemoteClipboard,
   listenRemoteFrame,
   listenRemoteMonitors,
+  listenSessionRejected,
+  listenSessionStatus,
+  moveWindowNextMonitor,
   pullLatestVideoFrame,
   requestRemoteKeyframe,
   requestRemoteMonitors,
+  requestRemoteSession,
   selectRemoteMonitor,
   sendChatMessage,
   sendClipboardText,
@@ -74,6 +79,9 @@ const remoteHeight = ref(0)
 const frameCount = ref(0)
 const liveFps = ref(0)
 const videoStats = ref<VideoStats | null>(null)
+const disconnectedTitle = ref<string | null>(null)
+const disconnectedDetail = ref<string | null>(null)
+const reconnecting = ref(false)
 
 const unlisteners: UnlistenFn[] = []
 let lastMoveSent = 0
@@ -87,26 +95,35 @@ let fpsFramesSinceTick = 0
 let fpsLastSample = performance.now()
 let lastMonitorRetry = 0
 
-const monitorOptions = computed(() => {
+const monitorButtons = computed(() => {
   if (monitors.value.length === 0) {
-    return [{ label: 'Monitor 1', value: 0 }]
+    return [{ id: 0, short: '1', tooltip: 'Monitor 1', isAll: false }]
   }
-  return monitors.value.map((m, idx) => {
+  let idx = 0
+  return monitors.value.map((m) => {
     if (m.id === ALL_MONITORS_ID) {
-      return { label: `Todas (${m.width}×${m.height})`, value: m.id }
+      return {
+        id: m.id,
+        short: 'All',
+        tooltip: `Todas las pantallas (${m.width}×${m.height})`,
+        isAll: true,
+      }
     }
+    idx += 1
     return {
-      label: `Mon ${idx + 1} (${m.width}×${m.height})${m.is_primary ? ' ★' : ''}`,
-      value: m.id,
+      id: m.id,
+      short: String(idx),
+      tooltip: `Monitor ${idx} (${m.width}×${m.height})${m.is_primary ? ' · Principal' : ''}`,
+      isAll: false,
     }
   })
 })
 
 const qualityOptions = [
-  { label: 'Baja (1024p)', value: 'low' },
-  { label: 'Balanceada (1440p)', value: 'balanced' },
-  { label: 'Alta (Full HD)', value: 'high' },
-  { label: 'Nativa (máxima)', value: 'native' },
+  { label: 'Baja', value: 'low' },
+  { label: 'Media', value: 'balanced' },
+  { label: 'FHD', value: 'high' },
+  { label: 'Nativa', value: 'native' },
 ]
 
 const aspectOptions = [
@@ -487,6 +504,33 @@ onMounted(async () => {
       }
     }),
   )
+  unlisteners.push(
+    await listenSessionStatus((status) => {
+      if (status.state === 'active') {
+        disconnectedTitle.value = null
+        disconnectedDetail.value = null
+        reconnecting.value = false
+      } else if (status.state === 'remote_disconnected') {
+        disconnectedTitle.value = 'Sesión finalizada'
+        disconnectedDetail.value =
+          status.detail || 'El equipo anfitrión finalizó la sesión.'
+        reconnecting.value = false
+      } else if (status.state === 'error' || status.state === 'signaling_disconnected') {
+        disconnectedTitle.value = 'Conexión interrumpida'
+        disconnectedDetail.value = formatFriendlyConnectionError(
+          status.detail || 'Se perdió la comunicación con el equipo remoto.',
+        )
+        reconnecting.value = false
+      }
+    }),
+  )
+  unlisteners.push(
+    await listenSessionRejected((ev) => {
+      disconnectedTitle.value = 'Solicitud no aceptada'
+      disconnectedDetail.value = formatFriendlyConnectionError(ev.reason)
+      reconnecting.value = false
+    }),
+  )
 })
 
 onBeforeUnmount(() => {
@@ -611,11 +655,35 @@ function mapCoords(e: MouseEvent): { x: number; y: number } | null {
   if (!target || remoteWidth.value === 0 || remoteHeight.value === 0) return null
   const rect = target.getBoundingClientRect()
   if (rect.width === 0 || rect.height === 0) return null
-  const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-  const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+
+  let drawLeft = rect.left
+  let drawTop = rect.top
+  let drawW = rect.width
+  let drawH = rect.height
+
+  // En `fit` y `ratio169` el elemento CSS usa `object-fit: contain`, por lo que `rect`
+  // incluye las franjas negras laterales o superior/inferior. Calculamos el rectángulo exacto
+  // donde realmente está dibujado el escritorio remoto para que cada clic coincida al píxel.
+  if (aspectMode.value === 'fit' || aspectMode.value === 'ratio169') {
+    const elemAspect = rect.width / rect.height
+    const contentAspect =
+      aspectMode.value === 'ratio169' ? 16 / 9 : remoteWidth.value / remoteHeight.value
+    if (elemAspect > contentAspect) {
+      drawH = rect.height
+      drawW = rect.height * contentAspect
+      drawLeft = rect.left + (rect.width - drawW) / 2
+    } else {
+      drawW = rect.width
+      drawH = rect.width / contentAspect
+      drawTop = rect.top + (rect.height - drawH) / 2
+    }
+  }
+
+  const nx = Math.max(0, Math.min(1, (e.clientX - drawLeft) / Math.max(1, drawW)))
+  const ny = Math.max(0, Math.min(1, (e.clientY - drawTop) / Math.max(1, drawH)))
   return {
-    x: Math.round(nx * remoteWidth.value),
-    y: Math.round(ny * remoteHeight.value),
+    x: Math.round(nx * (remoteWidth.value - 1)),
+    y: Math.round(ny * (remoteHeight.value - 1)),
   }
 }
 
@@ -644,7 +712,7 @@ function handleMouseMove(e: MouseEvent): void {
   const coords = mapCoords(e)
   if (!coords) return
   pendingMove = coords
-  if (!moveInFlight && performance.now() - lastMoveSent >= 16) {
+  if (!moveInFlight && performance.now() - lastMoveSent >= 12) {
     flushMouseMove()
   }
 }
@@ -667,12 +735,12 @@ function handleMouseButton(e: MouseEvent, pressed: boolean): void {
 
 async function handleWheel(e: WheelEvent): Promise<void> {
   const deltaY = e.deltaY < 0 ? 120 : e.deltaY > 0 ? -120 : 0
-  const deltaX = e.deltaX < 0 ? -120 : e.deltaX > 0 ? 120 : 0
+  const deltaX = e.deltaX < 0 ? 120 : e.deltaX > 0 ? -120 : 0
   await sendInputEvent({ type: 'mouse_wheel', delta_x: deltaX, delta_y: deltaY }).catch(() => {})
 }
 
 async function sendSpecialCombo(combo: SpecialCombo, label: string): Promise<void> {
-  if (!frameDataUrl.value) {
+  if (!hasH264Frame.value && !frameDataUrl.value) {
     $q.notify({ type: 'info', message: `No hay sesión remota activa para enviar ${label}.` })
     return
   }
@@ -689,10 +757,69 @@ async function handleDisconnect(): Promise<void> {
     await disconnectSession()
   } finally {
     frameDataUrl.value = null
+    hasH264Frame.value = false
     frameCount.value = 0
     chatMessages.value = []
     chatOpen.value = false
+    disconnectedTitle.value = null
+    disconnectedDetail.value = null
     void router.push('/')
+  }
+}
+
+async function handleQuickReconnect(): Promise<void> {
+  const targetId = store.activeRemoteDeviceId
+  if (!targetId) {
+    void router.push('/')
+    return
+  }
+  reconnecting.value = true
+  disconnectedTitle.value = null
+  disconnectedDetail.value = null
+  try {
+    await requestRemoteSession(targetId)
+    $q.notify({
+      type: 'info',
+      icon: 'sync',
+      message: `Reconectando con ${targetId.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3')}…`,
+    })
+  } catch (err) {
+    disconnectedTitle.value = 'No se pudo reconectar'
+    disconnectedDetail.value = formatFriendlyConnectionError(
+      err instanceof Error ? err.message : String(err),
+    )
+    reconnecting.value = false
+  }
+}
+
+async function handleMinimizeWindow(): Promise<void> {
+  if (!store.runtimeAvailable) return
+  try {
+    await getCurrentWindow().minimize()
+  } catch {
+    // ignorar
+  }
+}
+
+async function handleMoveNextMonitor(): Promise<void> {
+  if (!store.runtimeAvailable) return
+  try {
+    await moveWindowNextMonitor()
+  } catch {
+    // ignorar
+  }
+}
+
+async function handleBarDrag(e: MouseEvent): Promise<void> {
+  if (e.button !== 0 || !store.runtimeAvailable) return
+  try {
+    if (isFullscreen.value) {
+      // Al arrastrar la barra en pantalla completa, salir brevemente para permitir moverla a otro monitor.
+      await setFullscreenState(false)
+    }
+    await getCurrentWindow().startDragging()
+  } catch {
+    // ignorar
   }
 }
 
@@ -733,42 +860,43 @@ function isMyMessage(msg: ChatMessage): boolean {
     @dragleave.self="isDraggingFile = false"
     @drop.prevent="handleDropFiles"
   >
-    <!-- Barra de herramientas delgada estilo AnyDesk/RustDesk -->
+    <!-- Barra de herramientas profesional de 1 sola línea (sin saltos de renglón) -->
     <div
       v-if="!isFullscreen || toolbarExpanded"
       class="remote-toolbar row items-center no-wrap q-px-sm"
       :class="isFullscreen ? 'remote-toolbar--floating' : ''"
     >
-      <q-select
-        :model-value="selectedMonitorId"
-        :options="monitorOptions"
-        emit-value
-        map-options
-        dense
-        borderless
-        options-dense
-        dark
-        class="toolbar-select q-mr-xs"
-        style="min-width: 132px"
-        @update:model-value="handleSelectMonitor"
-      >
-        <template #prepend>
-          <q-icon name="monitor" size="15px" color="grey-4" />
-        </template>
-      </q-select>
+      <!-- Botones compactos solo icono para cada monitor (1, 2, Todas) -->
+      <div class="row items-center no-wrap q-gutter-x-xs">
+        <q-btn
+          v-for="mon in monitorButtons"
+          :key="mon.id"
+          flat
+          dense
+          no-caps
+          size="sm"
+          class="monitor-icon-btn"
+          :class="selectedMonitorId === mon.id ? 'monitor-icon-btn--active' : ''"
+          :color="selectedMonitorId === mon.id ? 'primary' : 'grey-4'"
+          @click="handleSelectMonitor(mon.id)"
+        >
+          <q-icon :name="mon.isAll ? 'grid_view' : 'monitor'" size="16px" />
+          <span v-if="!mon.isAll" class="monitor-num">{{ mon.short }}</span>
+          <q-tooltip>{{ mon.tooltip }}</q-tooltip>
+        </q-btn>
 
-      <q-btn
-        flat
-        dense
-        round
-        size="xs"
-        color="grey-4"
-        icon="refresh"
-        class="q-mr-xs"
-        @click="requestRemoteMonitors()"
-      >
-        <q-tooltip>Detectar monitores remotos</q-tooltip>
-      </q-btn>
+        <q-btn
+          flat
+          dense
+          round
+          size="xs"
+          color="grey-5"
+          icon="refresh"
+          @click="requestRemoteMonitors()"
+        >
+          <q-tooltip>Detectar monitores</q-tooltip>
+        </q-btn>
+      </div>
 
       <q-separator vertical dark inset class="q-mx-xs" />
 
@@ -781,12 +909,12 @@ function isMyMessage(msg: ChatMessage): boolean {
         borderless
         options-dense
         dark
-        class="toolbar-select q-mr-xs"
-        style="min-width: 128px"
+        class="toolbar-select"
+        style="min-width: 78px"
         @update:model-value="applyQuality"
       >
         <template #prepend>
-          <q-icon name="hd" size="15px" color="primary" />
+          <q-icon name="hd" size="14px" color="primary" />
         </template>
       </q-select>
 
@@ -798,8 +926,8 @@ function isMyMessage(msg: ChatMessage): boolean {
         options-dense
         dark
         suffix="fps"
-        class="toolbar-select q-mr-xs"
-        style="min-width: 66px"
+        class="toolbar-select"
+        style="min-width: 58px"
         @update:model-value="applyQuality"
       />
 
@@ -813,141 +941,179 @@ function isMyMessage(msg: ChatMessage): boolean {
         options-dense
         dark
         class="toolbar-select"
-        style="min-width: 82px"
+        style="min-width: 74px"
       >
         <template #prepend>
-          <q-icon name="aspect_ratio" size="15px" color="grey-4" />
+          <q-icon name="aspect_ratio" size="14px" color="grey-4" />
         </template>
       </q-select>
 
-      <q-space />
-
-      <span v-if="remoteWidth > 0" class="text-caption text-grey-4 q-mr-sm gt-xs">
-        {{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·
-        <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
-          {{ hasH264Frame ? 'Tiles HD' : 'JPEG' }}
+      <!-- Zona arrastrable para mover la ventana (incluso desde pantalla completa) -->
+      <div
+        class="toolbar-drag-spacer col row items-center justify-center no-wrap"
+        @mousedown="handleBarDrag"
+      >
+        <span v-if="remoteWidth > 0" class="toolbar-telemetry">
+          {{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·
+          <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
+            {{ hasH264Frame ? 'Tiles HD' : 'JPEG' }}
+          </span>
         </span>
-      </span>
+      </div>
 
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        :color="clipboardEnabled ? 'primary' : 'grey-5'"
-        icon="content_paste"
-        @click="toggleClipboard"
-      >
-        <q-tooltip>
-          Portapapeles automático {{ clipboardEnabled ? 'activo' : 'pausado' }}
-        </q-tooltip>
-      </q-btn>
+      <div class="row items-center no-wrap q-gutter-x-xs">
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          :color="clipboardEnabled ? 'primary' : 'grey-5'"
+          icon="content_paste"
+          @click="toggleClipboard"
+        >
+          <q-tooltip>
+            Portapapeles automático {{ clipboardEnabled ? 'activo' : 'pausado' }}
+          </q-tooltip>
+        </q-btn>
 
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        color="grey-3"
-        icon="content_paste_go"
-        aria-label="Enviar portapapeles"
-        @click="handleSendClipboard"
-      >
-        <q-tooltip>Forzar envío de portapapeles local</q-tooltip>
-      </q-btn>
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="content_paste_go"
+          aria-label="Enviar portapapeles"
+          @click="handleSendClipboard"
+        >
+          <q-tooltip>Forzar envío de portapapeles</q-tooltip>
+        </q-btn>
 
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        :class="{ 'chat-blink': unreadChat > 0 && !chatOpen }"
-        :color="unreadChat > 0 ? 'warning' : chatOpen ? 'primary' : 'grey-3'"
-        icon="chat"
-        aria-label="Chat"
-        @click="toggleChat"
-      >
-        <q-badge v-if="unreadChat > 0" color="negative" floating>{{ unreadChat }}</q-badge>
-        <q-tooltip>Chat de sesión</q-tooltip>
-      </q-btn>
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          :class="{ 'chat-blink': unreadChat > 0 && !chatOpen }"
+          :color="unreadChat > 0 ? 'warning' : chatOpen ? 'primary' : 'grey-3'"
+          icon="chat"
+          aria-label="Chat"
+          @click="toggleChat"
+        >
+          <q-badge v-if="unreadChat > 0" color="negative" floating>{{ unreadChat }}</q-badge>
+          <q-tooltip>Chat de sesión</q-tooltip>
+        </q-btn>
 
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        color="grey-3"
-        icon="folder_copy"
-        aria-label="Transferir archivos"
-        @click="router.push('/files')"
-      >
-        <q-tooltip>Transferencia de archivos (SHA-256)</q-tooltip>
-      </q-btn>
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="folder_copy"
+          aria-label="Transferir archivos"
+          @click="router.push('/files')"
+        >
+          <q-tooltip>Transferencia de archivos</q-tooltip>
+        </q-btn>
 
-      <q-btn-dropdown flat dense round size="sm" color="grey-3" icon="keyboard" dropdown-icon="none">
-        <q-list dense style="min-width: 210px">
-          <q-item
-            clickable
-            v-close-popup
-            @click="sendSpecialCombo('ctrl_shift_esc', 'Ctrl+Shift+Esc')"
-          >
-            <q-item-section>Administrador de tareas</q-item-section>
-          </q-item>
-          <q-item clickable v-close-popup @click="sendSpecialCombo('alt_tab', 'Alt+Tab')">
-            <q-item-section>Cambiar ventana (Alt + Tab)</q-item-section>
-          </q-item>
-          <q-item clickable v-close-popup @click="sendSpecialCombo('win_lock', 'Win+L')">
-            <q-item-section>Bloquear (Win + L)</q-item-section>
-          </q-item>
-          <q-item
-            clickable
-            v-close-popup
-            @click="sendSpecialCombo('ctrl_alt_del', 'Ctrl+Alt+Supr')"
-          >
-            <q-item-section>Ctrl + Alt + Supr</q-item-section>
-          </q-item>
-        </q-list>
-      </q-btn-dropdown>
+        <q-btn-dropdown flat dense round size="sm" color="grey-3" icon="bolt" dropdown-icon="none">
+          <q-tooltip>Acciones rápidas</q-tooltip>
+          <q-list dense style="min-width: 210px">
+            <q-item
+              clickable
+              v-close-popup
+              @click="sendSpecialCombo('ctrl_shift_esc', 'Ctrl+Shift+Esc')"
+            >
+              <q-item-section avatar><q-icon name="monitoring" size="18px" /></q-item-section>
+              <q-item-section>Administrador de tareas</q-item-section>
+            </q-item>
+            <q-item clickable v-close-popup @click="sendSpecialCombo('alt_tab', 'Alt+Tab')">
+              <q-item-section avatar><q-icon name="tab" size="18px" /></q-item-section>
+              <q-item-section>Cambiar ventana (Alt+Tab)</q-item-section>
+            </q-item>
+            <q-item clickable v-close-popup @click="sendSpecialCombo('win_lock', 'Win+L')">
+              <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
+              <q-item-section>Bloquear pantalla (Win+L)</q-item-section>
+            </q-item>
+            <q-item
+              clickable
+              v-close-popup
+              @click="sendSpecialCombo('ctrl_alt_del', 'Ctrl+Alt+Supr')"
+            >
+              <q-item-section avatar><q-icon name="security" size="18px" /></q-item-section>
+              <q-item-section>Enviar Ctrl + Alt + Supr</q-item-section>
+            </q-item>
+          </q-list>
+        </q-btn-dropdown>
 
-      <q-btn
-        v-if="isFullscreen"
-        flat
-        dense
-        round
-        size="sm"
-        color="grey-3"
-        icon="expand_less"
-        @click="toolbarExpanded = false"
-      >
-        <q-tooltip>Ocultar barra</q-tooltip>
-      </q-btn>
+        <q-separator vertical dark inset class="q-mx-xs" />
 
-      <q-btn
-        flat
-        dense
-        round
-        size="sm"
-        color="grey-3"
-        :icon="isFullscreen ? 'fullscreen_exit' : 'fullscreen'"
-        aria-label="Pantalla completa"
-        @click="toggleFullscreen"
-      >
-        <q-tooltip>
-          {{ isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa' }}
-        </q-tooltip>
-      </q-btn>
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="open_with"
+          @click="handleMoveNextMonitor"
+        >
+          <q-tooltip>Mover ventana al otro monitor</q-tooltip>
+        </q-btn>
 
-      <q-btn
-        unelevated
-        dense
-        no-caps
-        size="sm"
-        color="negative"
-        icon="call_end"
-        label="Desconectar"
-        class="q-ml-xs q-px-sm"
-        @click="handleDisconnect"
-      />
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="minimize"
+          @click="handleMinimizeWindow"
+        >
+          <q-tooltip>Minimizar ventana</q-tooltip>
+        </q-btn>
+
+        <q-btn
+          v-if="isFullscreen"
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="expand_less"
+          @click="toolbarExpanded = false"
+        >
+          <q-tooltip>Ocultar barra</q-tooltip>
+        </q-btn>
+
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          :icon="isFullscreen ? 'fullscreen_exit' : 'fullscreen'"
+          aria-label="Pantalla completa"
+          @click="toggleFullscreen"
+        >
+          <q-tooltip>
+            {{ isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa' }}
+          </q-tooltip>
+        </q-btn>
+
+        <q-btn
+          unelevated
+          dense
+          round
+          size="sm"
+          color="negative"
+          icon="call_end"
+          class="q-ml-xs"
+          @click="handleDisconnect"
+        >
+          <q-tooltip>Finalizar sesión</q-tooltip>
+        </q-btn>
+      </div>
     </div>
 
     <!-- Pestaña flotante mínima para mostrar la barra en pantalla completa -->
@@ -986,23 +1152,47 @@ function isMyMessage(msg: ChatMessage): boolean {
       />
 
       <div
-        v-else-if="!hasH264Frame"
+        v-else-if="!hasH264Frame && !disconnectedTitle"
         class="column items-center justify-center full-height q-pa-xl text-center"
       >
-        <q-icon name="desktop_windows" size="56px" color="grey-7" class="q-mb-sm" />
-        <div class="text-h6 text-grey-3">Esperando transmisión de pantalla</div>
-        <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 520px">
-          Conéctate desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto y espera a
-          que el equipo anfitrión acepte la conexión.
+        <q-spinner-rings color="primary" size="54px" class="q-mb-md" />
+        <div class="text-h6 text-grey-2">Conectando con el escritorio remoto…</div>
+        <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 460px">
+          Esperando la primera imagen del equipo anfitrión.
         </div>
-        <div v-if="videoStats" class="text-caption text-grey-6 q-mt-md mono-id">
-          H.264 · Chunks: {{ videoStats.chunks_rx }} · Frames: {{ videoStats.frames_completed }} ·
-          Decodificados: {{ videoStats.frames_decoded }} · Perdidos: {{ videoStats.frames_lost }}
-          <span v-if="videoStats.last_res"> · {{ videoStats.last_res }}</span>
-        </div>
-        <div v-if="videoStats?.last_error" class="text-caption text-negative q-mt-xs">
-          {{ videoStats.last_error }}
-        </div>
+      </div>
+
+      <!-- Tarjeta profesional de aviso de desconexión / error con reconexión rápida -->
+      <div v-if="disconnectedTitle" class="disconnect-overlay flex flex-center q-pa-md">
+        <q-card flat class="disconnect-card q-pa-lg text-center">
+          <q-avatar size="56px" color="negative" text-color="white" class="q-mb-md">
+            <q-icon name="link_off" size="30px" />
+          </q-avatar>
+          <div class="text-h6 text-white text-weight-bold">{{ disconnectedTitle }}</div>
+          <div class="text-body2 text-grey-4 q-mt-xs q-mb-lg">
+            {{ disconnectedDetail }}
+          </div>
+          <div class="row justify-center q-gutter-sm">
+            <q-btn
+              v-if="store.activeRemoteDeviceId"
+              unelevated
+              no-caps
+              color="primary"
+              icon="refresh"
+              label="Volver a conectar"
+              :loading="reconnecting"
+              @click="handleQuickReconnect"
+            />
+            <q-btn
+              outline
+              no-caps
+              color="grey-4"
+              icon="home"
+              label="Volver al inicio"
+              @click="handleDisconnect"
+            />
+          </div>
+        </q-card>
       </div>
 
       <!-- Overlay de arrastrar y soltar archivos -->
@@ -1133,15 +1323,71 @@ function isMyMessage(msg: ChatMessage): boolean {
 }
 
 .toolbar-select :deep(.q-field__control) {
-  min-height: 28px;
-  height: 28px;
-  font-size: 12px;
+  min-height: 26px;
+  height: 26px;
+  font-size: 11.5px;
 }
 
 .toolbar-select :deep(.q-field__native) {
-  min-height: 28px;
+  min-height: 26px;
   padding-top: 0;
   padding-bottom: 0;
+  white-space: nowrap;
+}
+
+.monitor-icon-btn {
+  min-width: 30px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  position: relative;
+}
+
+.monitor-icon-btn--active {
+  background: rgba(22, 163, 74, 0.22);
+  border: 1px solid rgba(22, 163, 74, 0.55);
+}
+
+.monitor-num {
+  font-size: 10px;
+  font-weight: 700;
+  margin-left: 3px;
+}
+
+.toolbar-drag-spacer {
+  min-width: 24px;
+  height: 36px;
+  cursor: grab;
+  user-select: none;
+  overflow: hidden;
+}
+
+.toolbar-drag-spacer:active {
+  cursor: grabbing;
+}
+
+.toolbar-telemetry {
+  font-size: 11px;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.disconnect-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 12, 18, 0.82);
+  backdrop-filter: blur(8px);
+  z-index: 30;
+}
+
+.disconnect-card {
+  width: 100%;
+  max-width: 400px;
+  border-radius: 14px;
+  background: #141a24;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .remote-canvas {

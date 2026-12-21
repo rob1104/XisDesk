@@ -15,7 +15,8 @@ pub use jpeg_codec::{
     split_video_into_chunks, unpack_relay_video_packet, SessionControlCommand,
     VideoFrameReassembler, ALL_MONITORS_ID, MAX_UDP_JPEG_PACKET_LEN, RELAY_MSG_CHAT,
     RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
-    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE, RELAY_MSG_SESSION_CONTROL,
+    RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 pub use tile_codec::{
     pack_tiles_for_ipc, unpack_tile_packet, TileEncoder, TilePacket, IPC_TILE_BATCH_MAGIC,

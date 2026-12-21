@@ -7,6 +7,7 @@ import { useAppStore } from '../stores/appStore'
 import {
   acceptIncomingSession,
   disconnectSession,
+  formatFriendlyConnectionError,
   listenIncomingSession,
   listenRemoteChat,
   listenSessionAuthRequired,
@@ -86,7 +87,8 @@ onMounted(async () => {
   unlisteners.push(
     await listenSessionRejected((ev) => {
       passwordDialogOpen.value = false
-      statusError.value = `Sesión rechazada: ${ev.reason}`
+      statusMessage.value = null
+      statusError.value = formatFriendlyConnectionError(ev.reason)
     }),
   )
   unlisteners.push(
@@ -98,17 +100,23 @@ onMounted(async () => {
     await listenSessionStatus((ev) => {
       if (ev.state === 'active' && ev.role === 'controller') {
         passwordDialogOpen.value = false
+        statusError.value = null
+        statusMessage.value = null
         void router.push('/remote')
       } else if (ev.state === 'active' && ev.role === 'host') {
         incoming.value = null
         hostSessionActive.value = true
         statusMessage.value = null
-      } else if (ev.state === 'closed') {
+      } else if (ev.state === 'closed' || ev.state === 'remote_disconnected') {
         hostSessionActive.value = false
         hostChatOpen.value = false
         hostChatMessages.value = []
+        if (ev.state === 'remote_disconnected' && ev.detail) {
+          $q.notify({ type: 'info', icon: 'link_off', message: ev.detail })
+        }
       } else if (ev.state === 'error' && ev.detail) {
-        statusError.value = ev.detail
+        statusMessage.value = null
+        statusError.value = formatFriendlyConnectionError(ev.detail)
       } else if (ev.state === 'signaling_disconnected') {
         store.onlineConnected = false
       }
@@ -436,12 +444,21 @@ async function handleHostDisconnect(): Promise<void> {
           type="text"
           class="full-width address-input mono-id"
           placeholder="Introduce el ID remoto (9 dígitos)..."
-          @focus="showSuggestions = true"
+          @focus="
+            () => {
+              showSuggestions = true
+              void store.refreshPresence()
+            }
+          "
           @blur="hideSuggestionsDelayed"
           @input="
             () => {
               showSuggestions = true
               activeSuggestionIdx = -1
+              const d = remoteId.replace(/\D/g, '')
+              if (d.length === 9) {
+                void store.refreshPresence([d])
+              }
             }
           "
           @keydown="onAddressKeydown"
@@ -469,8 +486,20 @@ async function handleHostDisconnect(): Promise<void> {
               <q-icon name="desktop_windows" size="16px" color="grey-5" />
             </div>
             <div class="col ellipsis">
-              <div class="text-body2 text-weight-medium ellipsis">
-                {{ item.custom_name || formatId(item.device_id) }}
+              <div class="row items-center no-wrap q-gutter-x-xs">
+                <span
+                  class="presence-dot"
+                  :class="
+                    store.isDeviceOnline(item.device_id) === true
+                      ? 'presence-dot--online'
+                      : store.isDeviceOnline(item.device_id) === false
+                        ? 'presence-dot--offline'
+                        : 'presence-dot--unknown'
+                  "
+                />
+                <div class="text-body2 text-weight-medium ellipsis">
+                  {{ item.custom_name || formatId(item.device_id) }}
+                </div>
               </div>
               <div class="text-caption text-grey mono-id">
                 {{ formatId(item.device_id) }}
@@ -481,6 +510,19 @@ async function handleHostDisconnect(): Promise<void> {
           </div>
         </div>
       </div>
+
+      <span
+        v-if="remoteId.replace(/\D/g, '').length === 9 && store.isDeviceOnline(remoteId) !== undefined"
+        class="row items-center no-wrap q-gutter-x-xs text-caption"
+      >
+        <span
+          class="presence-dot"
+          :class="store.isDeviceOnline(remoteId) ? 'presence-dot--online' : 'presence-dot--offline'"
+        />
+        <span :class="store.isDeviceOnline(remoteId) ? 'text-positive' : 'text-negative'">
+          {{ store.isDeviceOnline(remoteId) ? 'En línea' : 'Sin conexión' }}
+        </span>
+      </span>
 
       <q-btn
         flat
@@ -586,24 +628,43 @@ async function handleHostDisconnect(): Promise<void> {
         </div>
       </div>
 
-      <q-banner
+      <q-card
         v-if="statusError"
-        dense
-        rounded
-        class="bg-negative text-white q-mt-md"
-        style="max-width: 720px; width: 100%"
+        flat
+        bordered
+        class="status-alert-card status-alert-card--error q-mt-md q-px-md q-py-sm row items-center no-wrap q-gutter-sm"
       >
-        {{ statusError }}
-      </q-banner>
-      <q-banner
+        <q-icon name="error_outline" color="negative" size="22px" />
+        <div class="col text-body2">{{ statusError }}</div>
+        <q-btn
+          v-if="remoteId.replace(/\D/g, '').length === 9 || store.activeRemoteDeviceId"
+          unelevated
+          dense
+          no-caps
+          size="sm"
+          color="primary"
+          icon="refresh"
+          label="Reintentar"
+          class="q-px-sm"
+          @click="
+            connectToId(
+              remoteId.replace(/\D/g, '').length === 9 ? remoteId : store.activeRemoteDeviceId || '',
+            )
+          "
+        />
+        <q-btn flat dense round size="xs" icon="close" color="grey" @click="statusError = null" />
+      </q-card>
+
+      <q-card
         v-if="statusMessage"
-        dense
-        rounded
-        class="bg-info text-white q-mt-md"
-        style="max-width: 720px; width: 100%"
+        flat
+        bordered
+        class="status-alert-card status-alert-card--info q-mt-md q-px-md q-py-sm row items-center no-wrap q-gutter-sm"
       >
-        {{ statusMessage }}
-      </q-banner>
+        <q-spinner-dots color="primary" size="20px" />
+        <div class="col text-body2">{{ statusMessage }}</div>
+        <q-btn flat dense round size="xs" icon="close" color="grey" @click="statusMessage = null" />
+      </q-card>
     </div>
 
     <!-- Pestañas horizontales estilo AnyDesk + RustDesk -->
@@ -735,6 +796,26 @@ async function handleHostDisconnect(): Promise<void> {
                   class="absolute-top-left q-ma-xs"
                   :label="formatRelativeTime(rec.last_connected_at)"
                 />
+                <span
+                  class="presence-dot presence-dot--card absolute-top-right q-ma-sm"
+                  :class="
+                    store.isDeviceOnline(rec.device_id) === true
+                      ? 'presence-dot--online'
+                      : store.isDeviceOnline(rec.device_id) === false
+                        ? 'presence-dot--offline'
+                        : 'presence-dot--unknown'
+                  "
+                >
+                  <q-tooltip>
+                    {{
+                      store.isDeviceOnline(rec.device_id) === true
+                        ? 'En línea'
+                        : store.isDeviceOnline(rec.device_id) === false
+                          ? 'Sin conexión'
+                          : 'Consultando estado…'
+                    }}
+                  </q-tooltip>
+                </span>
               </div>
 
               <q-card-section class="row items-center justify-between q-py-sm">
@@ -851,7 +932,29 @@ async function handleHostDisconnect(): Promise<void> {
         >
           <q-card flat bordered class="device-card">
             <div class="device-banner row items-start justify-between q-pa-sm">
-              <q-badge color="dark" :label="dev.group_name" />
+              <div class="row items-center q-gutter-x-xs">
+                <span
+                  class="presence-dot presence-dot--card"
+                  :class="
+                    store.isDeviceOnline(dev.device_id) === true
+                      ? 'presence-dot--online'
+                      : store.isDeviceOnline(dev.device_id) === false
+                        ? 'presence-dot--offline'
+                        : 'presence-dot--unknown'
+                  "
+                >
+                  <q-tooltip>
+                    {{
+                      store.isDeviceOnline(dev.device_id) === true
+                        ? 'En línea'
+                        : store.isDeviceOnline(dev.device_id) === false
+                          ? 'Sin conexión'
+                          : 'Consultando estado…'
+                    }}
+                  </q-tooltip>
+                </span>
+                <q-badge color="dark" :label="dev.group_name" />
+              </div>
               <q-btn
                 flat
                 dense
@@ -1195,5 +1298,47 @@ async function handleHostDisconnect(): Promise<void> {
     transform: scale(1.18);
     box-shadow: 0 0 0 7px rgba(239, 68, 68, 0);
   }
+}
+.presence-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.presence-dot--card {
+  width: 11px;
+  height: 11px;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.45);
+}
+
+.presence-dot--online {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.75);
+}
+
+.presence-dot--offline {
+  background: #ef4444;
+}
+
+.presence-dot--unknown {
+  background: #6b7280;
+}
+
+.status-alert-card {
+  max-width: 660px;
+  width: 100%;
+  border-radius: 10px;
+}
+
+.status-alert-card--error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.status-alert-card--info {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.08);
 }
 </style>

@@ -11,7 +11,7 @@ pub use identity_client::{
     RegisterDevicePayload, SavedDeviceRecord, UpdateReleaseManifest, UpsertSavedDevicePayload,
 };
 pub use relay_client::RelayClient;
-pub use signaling_client::SignalingClient;
+pub use signaling_client::{check_devices_presence, SignalingClient};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

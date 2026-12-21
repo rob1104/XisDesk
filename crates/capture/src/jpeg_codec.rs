@@ -20,6 +20,7 @@ pub const RELAY_MSG_FILE_MSG: u8 = 0x15;
 pub const RELAY_MSG_VIDEO_CHUNK: u8 = 0x16;
 pub const RELAY_MSG_CHAT: u8 = 0x17;
 pub const RELAY_MSG_FILE_BIN_CHUNK: u8 = 0x18;
+pub const RELAY_MSG_SESSION_BYE: u8 = 0x1B;
 
 /// ID virtual para capturar todos los monitores combinados (escritorio virtual completo).
 pub const ALL_MONITORS_ID: u32 = 999;

@@ -64,3 +64,57 @@ impl SignalingClient {
         }
     }
 }
+
+/// Convierte una URL WebSocket de señalización (`ws://host:8082/ws`) en su endpoint HTTP
+/// `POST /v1/presence/check` y consulta qué dispositivos están en línea en este momento.
+pub async fn check_devices_presence(
+    signaling_ws_url: &str,
+    device_ids: &[String],
+) -> Result<std::collections::HashMap<String, bool>> {
+    if device_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let http_base = signaling_ws_url
+        .trim()
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let base = http_base
+        .strip_suffix("/ws")
+        .unwrap_or(&http_base)
+        .trim_end_matches('/');
+    let url = format!("{base}/v1/presence/check");
+
+    #[derive(serde::Serialize)]
+    struct Req<'a> {
+        device_ids: &'a [String],
+    }
+    #[derive(serde::Deserialize)]
+    struct Resp {
+        online: std::collections::HashMap<String, bool>,
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+    let resp = client
+        .post(&url)
+        .json(&Req { device_ids })
+        .send()
+        .await
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        return Err(NetworkError::Protocol(format!(
+            "presence check devolvió HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let body: Resp = resp
+        .json()
+        .await
+        .map_err(|e| NetworkError::Protocol(e.to_string()))?;
+    Ok(body.online)
+}

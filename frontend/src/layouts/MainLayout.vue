@@ -77,6 +77,22 @@ async function handleCheckUpdates(): Promise<void> {
     })
   }
 }
+
+async function handleInstallPortable(): Promise<void> {
+  try {
+    $q.notify({
+      type: 'info',
+      icon: 'download',
+      message: 'Descargando el instalador oficial de XisDesk…',
+    })
+    await store.installPortableApp()
+  } catch (err) {
+    $q.notify({
+      type: 'warning',
+      message: err instanceof Error ? err.message : 'No se pudo iniciar el instalador.',
+    })
+  }
+}
 </script>
 
 <template>
@@ -207,6 +223,23 @@ async function handleCheckUpdates(): Promise<void> {
           </q-list>
         </q-btn-dropdown>
 
+        <!-- Enlace discreto para instalar si está corriendo la versión portable -->
+        <q-btn
+          v-if="store.isPortable && store.runtimeAvailable"
+          flat
+          dense
+          no-caps
+          size="xs"
+          color="grey-6"
+          icon="download"
+          label="Instalar en este equipo"
+          :loading="store.installingApp"
+          class="q-mr-xs gt-xs"
+          @click="handleInstallPortable"
+        >
+          <q-tooltip>Estás usando XisDesk portable · Clic para instalarlo en Windows</q-tooltip>
+        </q-btn>
+
         <q-btn
           flat
           dense
@@ -219,30 +252,52 @@ async function handleCheckUpdates(): Promise<void> {
 
         <!-- Menú principal -->
         <q-btn flat dense round size="sm" icon="menu" aria-label="Menú">
-          <q-menu auto-close>
-            <q-list dense style="min-width: 220px">
-              <q-item clickable @click="router.push('/')">
+          <q-menu>
+            <q-list dense style="min-width: 245px">
+              <q-item clickable v-close-popup @click="router.push('/')">
                 <q-item-section avatar><q-icon name="home" size="18px" /></q-item-section>
                 <q-item-section>Inicio</q-item-section>
               </q-item>
-              <q-item clickable @click="router.push('/files')">
+              <q-item clickable v-close-popup @click="router.push('/files')">
                 <q-item-section avatar><q-icon name="folder_copy" size="18px" /></q-item-section>
                 <q-item-section>Transferencia de archivos</q-item-section>
               </q-item>
-              <q-item clickable @click="router.push('/security')">
+              <q-item clickable v-close-popup @click="router.push('/security')">
                 <q-item-section avatar><q-icon name="shield" size="18px" /></q-item-section>
                 <q-item-section>Seguridad y acceso desatendido</q-item-section>
               </q-item>
-              <q-item clickable @click="router.push('/settings')">
+              <q-item clickable v-close-popup @click="router.push('/settings')">
                 <q-item-section avatar><q-icon name="settings" size="18px" /></q-item-section>
                 <q-item-section>Configuración</q-item-section>
               </q-item>
               <q-separator />
-              <q-item clickable @click="handleCheckUpdates">
+              <q-item tag="label">
+                <q-item-section avatar><q-icon name="system_update_alt" size="18px" /></q-item-section>
+                <q-item-section>Minimizar a bandeja al cerrar</q-item-section>
+                <q-item-section side>
+                  <q-toggle
+                    dense
+                    color="primary"
+                    :model-value="store.minimizeToTray"
+                    @update:model-value="(val) => store.toggleMinimizeToTray(Boolean(val))"
+                  />
+                </q-item-section>
+              </q-item>
+              <q-item
+                v-if="store.isPortable && store.runtimeAvailable"
+                clickable
+                v-close-popup
+                @click="handleInstallPortable"
+              >
+                <q-item-section avatar><q-icon name="download" size="18px" color="primary" /></q-item-section>
+                <q-item-section>Instalar XisDesk en este equipo</q-item-section>
+              </q-item>
+              <q-separator />
+              <q-item clickable v-close-popup @click="handleCheckUpdates">
                 <q-item-section avatar><q-icon name="system_update" size="18px" /></q-item-section>
                 <q-item-section>Buscar actualizaciones</q-item-section>
               </q-item>
-              <q-item clickable @click="router.push('/system')">
+              <q-item clickable v-close-popup @click="router.push('/system')">
                 <q-item-section avatar><q-icon name="info" size="18px" /></q-item-section>
                 <q-item-section>Información del sistema</q-item-section>
               </q-item>

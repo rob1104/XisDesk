@@ -23,8 +23,8 @@ use xisdesk_capture::{
     unpack_relay_video_packet, unpack_tile_packet, CaptureBackend, MonitorInfo,
     SessionControlCommand, TileEncoder, TilePacket, VideoFrameReassembler, RELAY_MSG_CHAT,
     RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
-    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
-    RELAY_MSG_VIDEO_TILE,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE, RELAY_MSG_SESSION_CONTROL,
+    RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -707,6 +707,19 @@ fn spawn_host_loops(
                         RELAY_MSG_FILE_BIN_CHUNK => {
                             handle_incoming_file_bin_chunk(&app_rx, &mut pending_files, &packet);
                         }
+                        RELAY_MSG_SESSION_BYE => {
+                            stop_rx.store(true, Ordering::SeqCst);
+                            let _ = app_rx.emit(
+                                "session-status",
+                                SessionStatusEvent {
+                                    state: "remote_disconnected".to_string(),
+                                    role: Some(PeerRole::Host),
+                                    relay_addr: None,
+                                    detail: Some("El técnico cerró la sesión remota.".to_string()),
+                                },
+                            );
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -866,6 +879,19 @@ fn spawn_controller_loop(
                         RELAY_MSG_FILE_BIN_CHUNK => {
                             handle_incoming_file_bin_chunk(&app, &mut pending_files, &packet);
                         }
+                        RELAY_MSG_SESSION_BYE => {
+                            stop_flag.store(true, Ordering::SeqCst);
+                            let _ = app.emit(
+                                "session-status",
+                                SessionStatusEvent {
+                                    state: "remote_disconnected".to_string(),
+                                    role: Some(PeerRole::Controller),
+                                    relay_addr: None,
+                                    detail: Some("El equipo anfitrión finalizó la sesión.".to_string()),
+                                },
+                            );
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -876,6 +902,11 @@ fn spawn_controller_loop(
             }
         }
     });
+}
+
+/// Avisa explícitamente al par remoto que la sesión fue finalizada.
+pub async fn send_bye_via_relay(relay: &RelayClient) {
+    let _ = relay.send_opaque(&[RELAY_MSG_SESSION_BYE, 1]).await;
 }
 
 /// Envía un `InputEvent` del controlador al host remoto por el Relay ciego.

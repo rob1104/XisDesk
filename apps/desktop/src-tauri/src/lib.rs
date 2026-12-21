@@ -3,14 +3,18 @@
 mod session_runner;
 mod updater;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, Position, State, WindowEvent};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use xisdesk_capture::SessionControlCommand;
@@ -18,17 +22,24 @@ use xisdesk_core::{AppConfig, BrandConfig, SystemInfo};
 use xisdesk_device::{normalize_device_id, DeviceIdentity};
 use xisdesk_input::InputEvent;
 use xisdesk_network::{
-    AccountAuthResponse, DevicePublicRecord, IdentityClient, RegisterDevicePayload,
-    SavedDeviceRecord, SignalingClient, UpsertSavedDevicePayload,
+    check_devices_presence as net_check_presence, AccountAuthResponse, DevicePublicRecord,
+    IdentityClient, RegisterDevicePayload, SavedDeviceRecord, SignalingClient,
+    UpsertSavedDevicePayload,
 };
 use xisdesk_protocol::{ChatMessage, SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use xisdesk_security::{generate_nonce_hex, hash_password, verify_password, DeviceKeypair};
 
 use crate::session_runner::{
-    send_chat_via_relay, send_clipboard_via_relay, send_control_via_relay,
+    send_bye_via_relay, send_chat_via_relay, send_clipboard_via_relay, send_control_via_relay,
     send_file_bytes_via_relay, send_file_via_relay, send_input_via_relay, start_relay_session,
     ActiveSession, SessionStatusEvent,
 };
+
+#[derive(Debug, Clone, Serialize)]
+struct InstallStatus {
+    is_portable: bool,
+    minimize_to_tray: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct IncomingSessionEvent {
@@ -91,6 +102,7 @@ pub struct AppState {
     pub unattended_auth_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
     pub active_session: AsyncMutex<Option<ActiveSession>>,
+    pub minimize_to_tray: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -797,8 +809,12 @@ async fn send_file_bytes_over_session(
 
 #[tauri::command]
 async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.active_session.lock().await;
-    if let Some(session) = guard.take() {
+    let session_opt = {
+        let mut guard = state.active_session.lock().await;
+        guard.take()
+    };
+    if let Some(session) = session_opt {
+        send_bye_via_relay(&session.relay).await;
         session.stop();
     }
     let _ = app.emit(
@@ -811,6 +827,94 @@ async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Resul
         },
     );
     Ok(())
+}
+
+#[tauri::command]
+async fn check_devices_presence(
+    state: State<'_, AppState>,
+    signaling_url: Option<String>,
+    device_ids: Vec<String>,
+) -> Result<HashMap<String, bool>, String> {
+    let url = signaling_url.unwrap_or_else(|| state.config.endpoints.signaling_url.clone());
+    net_check_presence(&url, &device_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn move_window_next_monitor(window: tauri::WebviewWindow) -> Result<(), String> {
+    let monitors = window.available_monitors().map_err(|e| e.to_string())?;
+    if monitors.len() <= 1 {
+        return Ok(());
+    }
+    let current = window.current_monitor().map_err(|e| e.to_string())?;
+    let next_idx = if let Some(cur) = current {
+        let cur_pos = cur.position();
+        let idx = monitors
+            .iter()
+            .position(|m| m.position().x == cur_pos.x && m.position().y == cur_pos.y)
+            .unwrap_or(0);
+        (idx + 1) % monitors.len()
+    } else {
+        0
+    };
+
+    let was_fullscreen = window.is_fullscreen().unwrap_or(false);
+    if was_fullscreen {
+        let _ = window.set_fullscreen(false);
+    }
+    let target = &monitors[next_idx];
+    let pos = target.position();
+    window
+        .set_position(Position::Physical(tauri::PhysicalPosition::new(
+            pos.x + 24,
+            pos.y + 24,
+        )))
+        .map_err(|e| e.to_string())?;
+    if was_fullscreen {
+        let _ = window.set_fullscreen(true);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_install_status(state: State<'_, AppState>) -> InstallStatus {
+    InstallStatus {
+        is_portable: updater::detect_is_portable(),
+        minimize_to_tray: state.minimize_to_tray.load(Ordering::SeqCst),
+    }
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) {
+    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn install_from_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    identity_url: Option<String>,
+) -> Result<(), String> {
+    let url = identity_url.unwrap_or_else(|| state.config.endpoints.identity_url.clone());
+    let client = IdentityClient::new(url.clone());
+    let manifest = client
+        .fetch_latest_update()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no hay instalador disponible en el servidor".to_string())?;
+    let installer_url = manifest
+        .installer_url
+        .ok_or_else(|| "el servidor no publicó un instalador NSIS".to_string())?;
+    updater::install_update_impl(
+        &app,
+        &url,
+        &installer_url,
+        manifest.installer_sha256.as_deref(),
+        &manifest.version,
+        false,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -874,6 +978,7 @@ pub fn run() {
                 .map_err(|err| format!("error al inicializar clave del dispositivo: {err}"))?;
             let auth_path = config_file(app.handle(), "unattended_auth.json")?;
             let unattended_auth = StoredUnattendedAuth::load(&auth_path);
+            let minimize_to_tray = Arc::new(AtomicBool::new(true));
 
             tracing::info!(
                 product = %brand.product_name,
@@ -881,6 +986,47 @@ pub fn run() {
                 pubkey = %keypair.public_key_hex(),
                 "XisDesk iniciado"
             );
+
+            // Configurar ícono en la bandeja del sistema (funciona tanto instalado como portable).
+            let show_item = MenuItem::with_id(app, "tray_show", "Abrir XisDesk", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "Salir de XisDesk", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .tooltip(format!("{} — ID {}", brand.product_name, identity.device_id))
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "tray_show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "tray_quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app);
 
             app.manage(AppState {
                 brand,
@@ -891,8 +1037,18 @@ pub fn run() {
                 unattended_auth_path: auth_path,
                 signaling_tx: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
+                minimize_to_tray,
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.minimize_to_tray.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_brand_config,
@@ -926,6 +1082,11 @@ pub fn run() {
             send_file_over_session,
             send_file_bytes_over_session,
             disconnect_session,
+            check_devices_presence,
+            move_window_next_monitor,
+            get_install_status,
+            set_minimize_to_tray,
+            install_from_server,
             check_for_update,
             install_update
         ])

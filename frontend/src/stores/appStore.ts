@@ -13,16 +13,20 @@ import {
   accountLogin,
   accountRegister,
   accountUpsertDevice,
+  checkDevicesPresence,
   checkForUpdate,
   connectSignaling,
   fetchBrandConfig,
   fetchDeviceInfo,
   fetchServiceEndpoints,
   fetchSystemInfo,
+  getInstallStatus,
   getUnattendedSecurityStatus,
+  installFromServer,
   installUpdate,
   isTauriRuntime,
   registerDeviceOnline,
+  setMinimizeToTray,
   type AccountPublic,
   type AppConfig,
   type DeviceIdentity,
@@ -280,16 +284,19 @@ export const useAppStore = defineStore('app', () => {
     }
 
     try {
-      const [loadedBrand, loadedDevice, loadedSystem, loadedConfig] = await Promise.all([
+      const [loadedBrand, loadedDevice, loadedSystem, loadedConfig, installSt] = await Promise.all([
         fetchBrandConfig(),
         fetchDeviceInfo(),
         fetchSystemInfo(),
         fetchServiceEndpoints(),
+        getInstallStatus().catch(() => ({ is_portable: false, minimize_to_tray: true })),
       ])
       brand.value = loadedBrand
       device.value = loadedDevice
       system.value = loadedSystem
       config.value = loadedConfig
+      isPortable.value = installSt.is_portable
+      minimizeToTray.value = installSt.minimize_to_tray
       applyBrandCssVariables(loadedBrand)
       setTheme(loadedBrand.default_theme)
       await refreshUnattendedStatus()
@@ -302,6 +309,8 @@ export const useAppStore = defineStore('app', () => {
             logout()
           })
         }
+        void refreshPresence()
+        startPresencePolling()
         // Comprobar actualizaciones silenciosamente tras conectar.
         void checkUpdates(true)
       } catch {
@@ -309,6 +318,62 @@ export const useAppStore = defineStore('app', () => {
       }
     } catch (err) {
       initError.value = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  const devicePresence = ref<Record<string, boolean>>({})
+  const isPortable = ref(false)
+  const minimizeToTray = ref(true)
+  const installingApp = ref(false)
+  let presenceTimer: ReturnType<typeof setInterval> | null = null
+
+  async function refreshPresence(extraIds: string[] = []): Promise<void> {
+    if (!isTauriRuntime() || !onlineConnected.value) return
+    const idSet = new Set<string>()
+    for (const d of savedDevices.value) idSet.add(d.device_id)
+    for (const r of recentHosts.value) idSet.add(r.device_id)
+    for (const raw of extraIds) {
+      const clean = raw.replace(/\D/g, '')
+      if (clean.length === 9) idSet.add(clean)
+    }
+    const ids = Array.from(idSet)
+    if (ids.length === 0) return
+    try {
+      const map = await checkDevicesPresence(ids, signalingUrl.value)
+      devicePresence.value = { ...devicePresence.value, ...map }
+    } catch {
+      // Si el servidor signaling aún no tiene /v1/presence/check, ignorar silenciosamente.
+    }
+  }
+
+  function startPresencePolling(): void {
+    if (presenceTimer) return
+    presenceTimer = setInterval(() => {
+      void refreshPresence()
+    }, 12000)
+  }
+
+  function isDeviceOnline(deviceId: string): boolean | undefined {
+    const clean = deviceId.replace(/\D/g, '')
+    if (clean in devicePresence.value) return devicePresence.value[clean]
+    if (deviceId in devicePresence.value) return devicePresence.value[deviceId]
+    return undefined
+  }
+
+  async function toggleMinimizeToTray(enabled: boolean): Promise<void> {
+    minimizeToTray.value = enabled
+    if (isTauriRuntime()) {
+      await setMinimizeToTray(enabled).catch(() => {})
+    }
+  }
+
+  async function installPortableApp(): Promise<void> {
+    if (!isTauriRuntime()) return
+    installingApp.value = true
+    try {
+      await installFromServer(identityUrl.value)
+    } finally {
+      installingApp.value = false
     }
   }
 
@@ -390,6 +455,10 @@ export const useAppStore = defineStore('app', () => {
     updateDialogOpen,
     updateInstalling,
     updateError,
+    devicePresence,
+    isPortable,
+    minimizeToTray,
+    installingApp,
     formattedDeviceId,
     identityUrl,
     signalingUrl,
@@ -404,6 +473,10 @@ export const useAppStore = defineStore('app', () => {
     refreshSavedDevices,
     saveDevice,
     removeSavedDevice,
+    refreshPresence,
+    isDeviceOnline,
+    toggleMinimizeToTray,
+    installPortableApp,
     recordRecentHost,
     updateRecentThumbnail,
     removeRecentHost,

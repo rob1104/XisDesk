@@ -6,10 +6,11 @@ use std::sync::Arc;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 use xisdesk_protocol::{CandidateInfo, PeerRole, SignalingMessage, PROTOCOL_MAJOR};
@@ -19,6 +20,16 @@ const RELAY_TICKET_TTL_SECS: i64 = 60;
 const MAX_CLOCK_SKEW_SECS: i64 = 60;
 
 type Tx = mpsc::UnboundedSender<SignalingMessage>;
+
+#[derive(Debug, Deserialize)]
+struct PresenceCheckRequest {
+    device_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PresenceCheckResponse {
+    online: HashMap<String, bool>,
+}
 
 struct PendingSession {
     controller_device_id: String,
@@ -53,8 +64,23 @@ impl SignalingState {
 pub fn build_router(state: Arc<SignalingState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/presence/check", post(check_presence))
         .route("/ws", get(ws_handler))
         .with_state(state)
+}
+
+async fn check_presence(
+    State(state): State<Arc<SignalingState>>,
+    Json(req): Json<PresenceCheckRequest>,
+) -> impl IntoResponse {
+    let peers = state.peers.read().await;
+    let mut online = HashMap::with_capacity(req.device_ids.len());
+    for raw in req.device_ids.into_iter().take(200) {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        let is_on = peers.contains_key(&digits) || peers.contains_key(&raw);
+        online.insert(raw, is_on);
+    }
+    Json(PresenceCheckResponse { online })
 }
 
 async fn health(State(state): State<Arc<SignalingState>>) -> impl IntoResponse {
