@@ -1,14 +1,50 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRoute, useRouter } from 'vue-router'
+import type { UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
+import { isTauriRuntime, listenSessionStatus } from '../services/ipc'
 import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
 const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
+
+// Aviso global cuando el cliente remoto se desconecta de este equipo (anfitrión)
+const hostDisconnectDialogOpen = ref(false)
+const hostDisconnectMessage = ref('')
+const hostDisconnectTime = ref('')
+let unlistenSessionStatus: UnlistenFn | null = null
+
+onMounted(async () => {
+  if (!isTauriRuntime()) return
+  unlistenSessionStatus = await listenSessionStatus((ev) => {
+    if (ev.state === 'remote_disconnected' && ev.role === 'host') {
+      hostDisconnectMessage.value =
+        ev.detail || 'El cliente remoto se desconectó y finalizó la sesión.'
+      hostDisconnectTime.value = new Date().toLocaleTimeString()
+      hostDisconnectDialogOpen.value = true
+      try {
+        const win = getCurrentWindow()
+        void win.unminimize()
+        void win.show()
+        void win.setFocus()
+      } catch {
+        // ignorar si no es posible enfocar ventana
+      }
+    }
+  })
+})
+
+onBeforeUnmount(() => {
+  if (unlistenSessionStatus) {
+    unlistenSessionStatus()
+    unlistenSessionStatus = null
+  }
+})
 
 // Diálogo de cuenta (Iniciar sesión / Crear cuenta)
 const authMode = ref<'login' | 'register'>('login')
@@ -457,6 +493,27 @@ async function handleInstallPortable(): Promise<void> {
             :loading="store.updateInstalling"
             @click="store.applyUpdate"
           />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
+    <!-- Aviso global cuando el cliente remoto se desconecta de este equipo -->
+    <q-dialog v-model="hostDisconnectDialogOpen" persistent>
+      <q-card style="min-width: 340px; max-width: 420px">
+        <q-card-section class="row items-center q-gutter-sm q-pb-xs">
+          <q-avatar color="warning" text-color="dark" icon="link_off" size="38px" />
+          <div>
+            <div class="text-subtitle1 text-weight-bold">Cliente desconectado</div>
+            <div v-if="hostDisconnectTime" class="text-caption text-grey">
+              Hora: {{ hostDisconnectTime }}
+            </div>
+          </div>
+        </q-card-section>
+        <q-card-section class="text-body2 q-pt-sm">
+          {{ hostDisconnectMessage }}
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn unelevated color="primary" label="Aceptar" v-close-popup />
         </q-card-actions>
       </q-card>
     </q-dialog>

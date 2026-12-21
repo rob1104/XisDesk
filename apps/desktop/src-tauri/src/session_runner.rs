@@ -960,7 +960,10 @@ fn spawn_host_loops(
                                     state: "remote_disconnected".to_string(),
                                     role: Some(PeerRole::Host),
                                     relay_addr: None,
-                                    detail: Some("El técnico cerró la sesión remota.".to_string()),
+                                    detail: Some(
+                                        "El cliente remoto se desconectó y finalizó la sesión."
+                                            .to_string(),
+                                    ),
                                 },
                             );
                             break;

@@ -111,7 +111,7 @@ onMounted(async () => {
         hostSessionActive.value = false
         hostChatOpen.value = false
         hostChatMessages.value = []
-        if (ev.state === 'remote_disconnected' && ev.detail) {
+        if (ev.state === 'remote_disconnected' && ev.role !== 'host' && ev.detail) {
           $q.notify({ type: 'info', icon: 'link_off', message: ev.detail })
         }
       } else if (ev.state === 'error' && ev.detail) {
