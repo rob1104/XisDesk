@@ -1,8 +1,9 @@
 //! Cliente UDP para el Relay ciego (`servers/relay`).
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::time::Duration;
 
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -14,6 +15,8 @@ const PKT_REGISTER: u8 = 0x01;
 const PKT_OK: u8 = 0x02;
 
 const MAX_DATAGRAM_LEN: usize = 65_507;
+/// Buffer UDP de 4 MB para evitar descartes del kernel Windows (por defecto 64 KB) en ráfagas IDR H.264.
+const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct RelayClient {
     socket: UdpSocket,
@@ -21,8 +24,26 @@ pub struct RelayClient {
     session_id: Uuid,
 }
 
+fn bind_tuned_udp_socket(relay_addr: SocketAddr) -> Result<UdpSocket> {
+    let (domain, bind_addr): (Domain, SocketAddr) = if relay_addr.is_ipv4() {
+        (Domain::IPV4, SocketAddr::from(([0, 0, 0, 0], 0)))
+    } else {
+        (Domain::IPV6, SocketAddr::from(([0u16; 8], 0)))
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    sock.set_nonblocking(true)
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+    sock.bind(&bind_addr.into())
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+    let std_sock: StdUdpSocket = sock.into();
+    UdpSocket::from_std(std_sock).map_err(|e| NetworkError::ConnectFailed(e.to_string()))
+}
+
 impl RelayClient {
-    /// Abre un socket UDP local, se registra en el Relay con el ticket firmado
+    /// Abre un socket UDP local con buffers de 4 MB, se registra en el Relay con el ticket firmado
     /// y espera confirmación `PKT_OK`.
     pub async fn connect(
         relay_addr: SocketAddr,
@@ -30,14 +51,7 @@ impl RelayClient {
         compact_ticket: &str,
         ack_timeout: Duration,
     ) -> Result<Self> {
-        let bind_addr = if relay_addr.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket = UdpSocket::bind(bind_addr)
-            .await
-            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+        let socket = bind_tuned_udp_socket(relay_addr)?;
 
         let mut packet = Vec::with_capacity(1 + compact_ticket.len());
         packet.push(PKT_REGISTER);

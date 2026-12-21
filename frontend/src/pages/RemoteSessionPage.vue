@@ -285,6 +285,8 @@ function startVideoRenderLoop(): void {
             const copy = new Uint8Array(viewBytes.byteLength)
             copy.set(new Uint8Array(viewBytes.buffer, viewBytes.byteOffset, viewBytes.byteLength))
             buf = copy.buffer
+          } else if (Array.isArray(raw)) {
+            buf = new Uint8Array(raw as number[]).buffer
           }
           if (!buf || buf.byteLength < 8) return
           const view = new DataView(buf)

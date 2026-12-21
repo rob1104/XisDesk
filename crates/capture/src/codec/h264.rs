@@ -287,4 +287,53 @@ mod tests {
         assert_eq!(frame.data.len(), (w * h * 4) as usize);
         Ok(())
     }
+
+    #[test]
+    fn h264_roundtrip_1080p_and_pframes() -> Result<()> {
+        for (w, h) in [(1366u32, 768u32), (1920, 1080), (2560, 1440), (3840, 1080)] {
+            let stride = (w * 4) as usize;
+            let mut data = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * stride + x * 4;
+                    data[i] = ((x ^ y) & 0xFF) as u8;
+                    data[i + 1] = ((x * 3 + y) & 0xFF) as u8;
+                    data[i + 2] = ((y * 5) & 0xFF) as u8;
+                    data[i + 3] = 255;
+                }
+            }
+            let raw = RawFrame {
+                monitor_id: 0,
+                width: w,
+                height: h,
+                stride,
+                format: PixelFormat::Bgra8,
+                timestamp_us: 1_000,
+                data,
+            };
+
+            let mut encoder = OpenH264Encoder::new(H264EncoderSettings {
+                max_width: 0,
+                bitrate_kbps: 4_000,
+                fps: 30,
+            });
+            let encoded = encoder.encode_frame(&raw, true)?;
+            eprintln!(
+                "{}x{} IDR: keyframe={}, bytes={}",
+                w,
+                h,
+                encoded.header.keyframe,
+                encoded.data.len()
+            );
+            assert!(encoded.header.keyframe);
+            assert!(!encoded.data.is_empty());
+
+            let mut decoder = OpenH264Decoder::new()?;
+            let decoded = decoder.decode_to_rgba(&encoded.data, encoded.header.keyframe, 1_000)?;
+            let frame =
+                decoded.ok_or_else(|| CaptureError::Codec(format!("no decodificó {w}x{h}")))?;
+            assert_eq!((frame.width, frame.height), (w, h));
+        }
+        Ok(())
+    }
 }

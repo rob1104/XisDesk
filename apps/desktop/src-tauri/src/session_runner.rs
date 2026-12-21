@@ -22,10 +22,11 @@ use uuid::Uuid;
 use xisdesk_capture::codec::H264EncoderSettings;
 use xisdesk_capture::{
     fast_frame_hash, split_encoded_video_into_chunks, unpack_relay_video_packet, CaptureBackend,
-    EncodedFrameReassembler, EncodedVideoPacket, MonitorInfo, OpenH264Decoder, OpenH264Encoder,
-    SessionControlCommand, CODEC_TYPE_H264, RELAY_MSG_CHAT, RELAY_MSG_CLIPBOARD_TEXT,
-    RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
-    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_ENCODED_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    EncodedFrameReassembler, EncodedVideoPacket, FrameReassembler, MonitorInfo, OpenH264Decoder,
+    OpenH264Encoder, SessionControlCommand, CODEC_TYPE_H264, RELAY_MSG_CHAT,
+    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK,
+    RELAY_MSG_VIDEO_ENCODED_CHUNK, RELAY_MSG_VIDEO_JPEG,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -631,7 +632,11 @@ fn spawn_host_loops(
                             tracing::warn!(error = %err, "error al enviar chunk H.264 por relay");
                             break;
                         }
-                        if idx % 2 == 1 {
+                        if idx % 32 == 31 {
+                            // Dosifica ráfagas IDR grandes (~38 KB por bloque) para no desbordar
+                            // routers NAT ni buffers UDP; P-frames (<38 KB) salen sin ninguna pausa.
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        } else if idx % 8 == 7 {
                             tokio::task::yield_now().await;
                         }
                     }
@@ -786,6 +791,7 @@ fn spawn_controller_loop(
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut reassembler = EncodedFrameReassembler::new();
+        let mut jpeg_reassembler = FrameReassembler::new();
         let mut decoder_opt = match OpenH264Decoder::new() {
             Ok(dec) => Some(dec),
             Err(err) => {
@@ -809,6 +815,21 @@ fn spawn_controller_loop(
         ) {
             let _ = relay.send_opaque(&kf).await;
         }
+
+        // Segundo intento rápido (450 ms) por si el Host terminó de registrarse en el Relay justo después.
+        let relay_kf_warmup = relay.clone();
+        let stop_kf_warmup = stop_flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if !stop_kf_warmup.load(Ordering::SeqCst) {
+                if let Ok(kf) = encode_tagged_json(
+                    RELAY_MSG_SESSION_CONTROL,
+                    &SessionControlCommand::RequestKeyframe,
+                ) {
+                    let _ = relay_kf_warmup.send_opaque(&kf).await;
+                }
+            }
+        });
 
         while !stop_flag.load(Ordering::SeqCst) {
             match relay.recv_opaque(Duration::from_millis(500)).await {
@@ -892,6 +913,21 @@ fn spawn_controller_loop(
                                         decoder_opt = OpenH264Decoder::new().ok();
                                     }
                                 }
+                            }
+                        }
+                        RELAY_MSG_VIDEO_CHUNK => {
+                            if let Some((width, height, jpeg_bytes)) =
+                                jpeg_reassembler.push_chunk(&packet)
+                            {
+                                let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
+                                let _ = app.emit(
+                                    "remote-frame",
+                                    RemoteFrameEvent {
+                                        jpeg_base64,
+                                        width,
+                                        height,
+                                    },
+                                );
                             }
                         }
                         RELAY_MSG_VIDEO_JPEG => {

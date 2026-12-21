@@ -16,14 +16,13 @@ pub const RELAY_MSG_VIDEO_ENCODED_CHUNK: u8 = 0x19;
 pub const CODEC_TYPE_H264: u8 = 1;
 /// Bandera en `flags` que indica frame clave (IDR / I-frame).
 pub const ENCODED_FLAG_KEYFRAME: u8 = 0x01;
-/// Tamaño de fragmento UDP: `8 KB` reduce ~7x el número de datagramas respecto a 1.2 KB
-/// y es ~6x más resiliente que 48 KB frente a fragmentación IP en redes reales.
-pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 8_000;
+/// Tamaño de fragmento UDP seguro bajo MTU 1500 (cero fragmentación IP en routers/NAT/Internet).
+pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 1_200;
 /// Encabezado binario compacto:
 /// `[tag:1][frame_id:4][chunk_idx:2][total_chunks:2][codec_type:1][flags:1][width:2][height:2][timestamp_ms:8]` = 23 bytes.
 pub const ENCODED_CHUNK_HEADER_LEN: usize = 23;
 /// Máximo de frames simultáneos en reensamblado (evita que un P-frame nuevo aborte un IDR en vuelo).
-const MAX_INFLIGHT_FRAMES: usize = 4;
+const MAX_INFLIGHT_FRAMES: usize = 6;
 
 /// Frame de video comprimido listo para fragmentar o ya reensamblado.
 #[derive(Debug, Clone, PartialEq, Eq)]
