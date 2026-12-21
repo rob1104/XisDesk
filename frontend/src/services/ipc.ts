@@ -84,6 +84,7 @@ export interface SessionRejectedEvent {
 }
 
 export interface SessionStatusEvent {
+  session_id?: string | null
   state: string
   role: 'controller' | 'host' | null
   relay_addr: string | null
@@ -240,8 +241,12 @@ export async function sendInputEvent(event: InputEvent): Promise<void> {
   return invoke<void>('send_input_event', { event })
 }
 
-export async function disconnectSession(): Promise<void> {
-  return invoke<void>('disconnect_session')
+export async function setFocusedSession(sessionId: string): Promise<void> {
+  return invoke<void>('set_focused_session', { sessionId })
+}
+
+export async function disconnectSession(sessionId?: string): Promise<void> {
+  return invoke<void>('disconnect_session', { sessionId: sessionId ?? null })
 }
 
 export async function listenRemoteFrame(

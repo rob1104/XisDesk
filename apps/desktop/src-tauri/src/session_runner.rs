@@ -64,6 +64,7 @@ pub struct RemoteFrameEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionStatusEvent {
+    pub session_id: Option<String>,
     pub state: String,
     pub role: Option<PeerRole>,
     pub relay_addr: Option<String>,
@@ -116,6 +117,7 @@ struct PendingFile {
 
 /// Controla el ciclo de vida de la sesión activa en segundo plano.
 pub struct ActiveSession {
+    pub session_id: String,
     pub stop_flag: Arc<AtomicBool>,
     pub relay: Arc<RelayClient>,
     pub role: PeerRole,
@@ -654,9 +656,11 @@ pub async fn start_relay_session(
     let video_stats = Arc::new(Mutex::new(VideoStats::default()));
     let file_acks = Arc::new(Mutex::new(HashMap::<Uuid, u64>::new()));
 
+    let session_id_str = session_id.to_string();
     let _ = app.emit(
         "session-status",
         SessionStatusEvent {
+            session_id: Some(session_id_str.clone()),
             state: "active".to_string(),
             role: Some(role),
             relay_addr: Some(relay_addr.to_string()),
@@ -677,6 +681,7 @@ pub async fn start_relay_session(
         PeerRole::Host => {
             spawn_host_loops(
                 app,
+                session_id_str.clone(),
                 relay.clone(),
                 stop_flag.clone(),
                 clipboard_enabled.clone(),
@@ -687,6 +692,7 @@ pub async fn start_relay_session(
         PeerRole::Controller => {
             spawn_controller_loop(
                 app,
+                session_id_str.clone(),
                 relay.clone(),
                 stop_flag.clone(),
                 clipboard_enabled.clone(),
@@ -699,6 +705,7 @@ pub async fn start_relay_session(
     }
 
     Ok(ActiveSession {
+        session_id: session_id_str,
         stop_flag,
         relay,
         role,
@@ -723,8 +730,10 @@ async fn send_monitor_list(relay: &RelayClient) -> Vec<MonitorInfo> {
     monitors
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_loops(
     app: AppHandle,
+    session_id: String,
     relay: Arc<RelayClient>,
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
@@ -761,6 +770,7 @@ fn spawn_host_loops(
     let app_tx = app.clone();
     let settings_tx = settings.clone();
     let kf_tx = keyframe_requested.clone();
+    let sid_tx = session_id.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
         let mut tile_encoder = TileEncoder::new();
@@ -817,6 +827,7 @@ fn spawn_host_loops(
                     let _ = app_tx.emit(
                         "session-status",
                         SessionStatusEvent {
+                            session_id: Some(sid_tx.clone()),
                             state: "error".to_string(),
                             role: Some(PeerRole::Host),
                             relay_addr: None,
@@ -957,6 +968,7 @@ fn spawn_host_loops(
                             let _ = app_rx.emit(
                                 "session-status",
                                 SessionStatusEvent {
+                                    session_id: Some(session_id.clone()),
                                     state: "remote_disconnected".to_string(),
                                     role: Some(PeerRole::Host),
                                     relay_addr: None,
@@ -983,6 +995,7 @@ fn spawn_host_loops(
 #[allow(clippy::too_many_arguments)]
 fn spawn_controller_loop(
     app: AppHandle,
+    session_id: String,
     relay: Arc<RelayClient>,
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
@@ -1150,6 +1163,7 @@ fn spawn_controller_loop(
                             let _ = app.emit(
                                 "session-status",
                                 SessionStatusEvent {
+                                    session_id: Some(session_id.clone()),
                                     state: "remote_disconnected".to_string(),
                                     role: Some(PeerRole::Controller),
                                     relay_addr: None,

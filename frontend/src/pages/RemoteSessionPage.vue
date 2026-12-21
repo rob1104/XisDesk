@@ -569,6 +569,10 @@ onMounted(async () => {
   document.addEventListener('fullscreenchange', onBrowserFullscreenChange)
 
   if (!store.runtimeAvailable) return
+  if (store.remoteTabs.length === 0) {
+    void router.replace('/')
+    return
+  }
 
   // Arrancar el bucle de video de inmediato antes de cualquier await de listeners secundarios.
   startVideoRenderLoop()
@@ -667,6 +671,10 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listenSessionStatus((status) => {
+      if (status.role === 'host') return
+      if (status.session_id && store.activeTabSessionId && status.session_id !== store.activeTabSessionId) {
+        return
+      }
       if (status.state === 'active') {
         disconnectedTitle.value = null
         disconnectedDetail.value = null
@@ -1091,9 +1099,10 @@ async function sendSpecialCombo(combo: SpecialCombo, label: string): Promise<voi
 }
 
 async function handleDisconnect(): Promise<void> {
+  const closingId = store.activeTabSessionId
   try {
     await setFullscreenState(false)
-    await disconnectSession()
+    await disconnectSession(closingId ?? undefined)
   } finally {
     frameDataUrl.value = null
     hasH264Frame.value = false
@@ -1102,7 +1111,10 @@ async function handleDisconnect(): Promise<void> {
     chatOpen.value = false
     disconnectedTitle.value = null
     disconnectedDetail.value = null
-    void router.push('/')
+    const next = closingId ? store.closeRemoteTab(closingId) : null
+    if (!next) {
+      void router.push('/')
+    }
   }
 }
 

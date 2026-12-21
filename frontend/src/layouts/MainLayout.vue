@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
-import { isTauriRuntime, listenSessionStatus } from '../services/ipc'
+import { disconnectSession, isTauriRuntime, listenSessionStatus } from '../services/ipc'
 import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
@@ -18,6 +18,25 @@ const hostDisconnectDialogOpen = ref(false)
 const hostDisconnectMessage = ref('')
 const hostDisconnectTime = ref('')
 let unlistenSessionStatus: UnlistenFn | null = null
+
+async function switchToTab(sessionId: string): Promise<void> {
+  await store.focusRemoteTab(sessionId)
+  if (route.path !== '/remote') {
+    await router.push('/remote')
+  }
+}
+
+async function closeTab(sessionId: string): Promise<void> {
+  try {
+    await disconnectSession(sessionId)
+  } catch {
+    // ignorar si ya estaba cerrada
+  }
+  const next = store.closeRemoteTab(sessionId)
+  if (!next && route.path === '/remote') {
+    await router.push('/')
+  }
+}
 
 onMounted(async () => {
   if (!isTauriRuntime()) return
@@ -34,6 +53,25 @@ onMounted(async () => {
         void win.setFocus()
       } catch {
         // ignorar si no es posible enfocar ventana
+      }
+      return
+    }
+    if (
+      ev.session_id &&
+      (ev.state === 'remote_disconnected' || ev.state === 'closed' || ev.state === 'error') &&
+      ev.role !== 'host'
+    ) {
+      const wasActive = store.activeTabSessionId === ev.session_id
+      const next = store.closeRemoteTab(ev.session_id)
+      if (wasActive && !next && route.path === '/remote') {
+        void router.push('/')
+      }
+      if (ev.state === 'remote_disconnected' && ev.detail) {
+        $q.notify({
+          type: 'warning',
+          icon: 'link_off',
+          message: ev.detail,
+        })
       }
     }
   })
@@ -158,17 +196,32 @@ async function handleInstallPortable(): Promise<void> {
           :class="route.path === '/' ? 'tab-pill-active' : 'text-grey'"
           @click="router.push('/')"
         />
-        <q-btn
-          flat
-          dense
-          no-caps
-          size="sm"
-          icon="desktop_windows"
-          label="Sesión remota"
-          class="q-ml-xs"
-          :class="route.path === '/remote' ? 'tab-pill-active' : 'text-grey'"
-          @click="router.push('/remote')"
-        />
+        <div
+          v-for="tab in store.remoteTabs"
+          :key="tab.sessionId"
+          class="remote-tab-pill row items-center no-wrap q-ml-xs cursor-pointer"
+          :class="
+            route.path === '/remote' && store.activeTabSessionId === tab.sessionId
+              ? 'tab-pill-active'
+              : 'remote-tab-inactive'
+          "
+          @click="switchToTab(tab.sessionId)"
+        >
+          <q-icon name="circle" size="7px" color="positive" class="q-mr-xs" />
+          <q-icon name="desktop_windows" size="14px" class="q-mr-xs" />
+          <span class="remote-tab-label">{{ tab.label }}</span>
+          <q-btn
+            flat
+            dense
+            round
+            size="xs"
+            icon="close"
+            class="q-ml-xs remote-tab-close"
+            @click.stop="closeTab(tab.sessionId)"
+          >
+            <q-tooltip>Desconectar y cerrar pestaña</q-tooltip>
+          </q-btn>
+        </div>
 
         <q-space />
 
@@ -350,7 +403,9 @@ async function handleInstallPortable(): Promise<void> {
           store.remoteFullscreen ? 'page-fullscreen' : '',
         ]"
       >
-        <router-view />
+        <router-view
+          :key="route.path === '/remote' ? (store.activeTabSessionId ?? 'remote') : route.path"
+        />
       </q-page>
     </q-page-container>
 
@@ -542,5 +597,32 @@ async function handleInstallPortable(): Promise<void> {
   background: rgba(22, 163, 74, 0.18);
   color: #4ade80;
   border-radius: 6px;
+}
+.remote-tab-pill {
+  padding: 2px 6px 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  max-width: 190px;
+  height: 28px;
+  transition: background 0.15s ease;
+}
+.remote-tab-inactive {
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+}
+.remote-tab-inactive:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+.remote-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-tab-close {
+  opacity: 0.7;
+}
+.remote-tab-close:hover {
+  opacity: 1;
+  color: #ff6b6b;
 }
 </style>

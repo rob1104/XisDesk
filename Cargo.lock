@@ -2321,7 +2321,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xisdesk-api"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "axum",
  "chrono",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-capture"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "image",
  "openh264",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-clipboard"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-core"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-device"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-file-transfer"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-identity"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "axum",
  "chrono",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-input"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-network"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-platform-windows"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "windows",
  "xisdesk-capture",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-protocol"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-relay"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "chrono",
  "serde_json",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-security"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "argon2",
  "chrono",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-session"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "chrono",
  "serde",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "xisdesk-signaling"
-version = "0.10.5"
+version = "0.10.7"
 dependencies = [
  "axum",
  "chrono",

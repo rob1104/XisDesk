@@ -102,6 +102,10 @@ onMounted(async () => {
         passwordDialogOpen.value = false
         statusError.value = null
         statusMessage.value = null
+        const targetId = remoteId.value.trim() || store.activeRemoteDeviceId || ''
+        if (ev.session_id) {
+          store.openRemoteTab(ev.session_id, targetId)
+        }
         void router.push('/remote')
       } else if (ev.state === 'active' && ev.role === 'host') {
         incoming.value = null

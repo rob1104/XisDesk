@@ -19,6 +19,11 @@ body,
 body.body--dark {
   background-color: var(--brand-dark-surface);
   color: #e2e8f0;
+  --q-negative: #ff5252;
+}
+
+body.body--dark .text-negative {
+  color: #ff6b6b !important;
 }
 
 body.body--light {

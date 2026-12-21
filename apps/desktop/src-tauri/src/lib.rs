@@ -101,8 +101,29 @@ pub struct AppState {
     pub unattended_auth: Mutex<StoredUnattendedAuth>,
     pub unattended_auth_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
-    pub active_session: AsyncMutex<Option<ActiveSession>>,
+    pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
+    pub focused_session_id: Mutex<Option<String>>,
     pub minimize_to_tray: Arc<AtomicBool>,
+}
+
+async fn get_focused_session_relay(
+    state: &State<'_, AppState>,
+) -> Result<(Arc<xisdesk_network::RelayClient>, Arc<Mutex<HashMap<Uuid, u64>>>), String> {
+    let focused = state
+        .focused_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let guard = state.sessions.lock().await;
+    if let Some(fid) = focused {
+        if let Some(s) = guard.get(&fid) {
+            return Ok((s.relay.clone(), s.file_acks.clone()));
+        }
+    }
+    if let Some(s) = guard.values().next() {
+        return Ok((s.relay.clone(), s.file_acks.clone()));
+    }
+    Err("no hay sesión remota activa".to_string())
 }
 
 #[tauri::command]
@@ -365,6 +386,7 @@ async fn connect_signaling(
         let _ = app_loop.emit(
             "session-status",
             SessionStatusEvent {
+                session_id: None,
                 state: "signaling_disconnected".to_string(),
                 role: None,
                 relay_addr: None,
@@ -488,20 +510,24 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
             role,
             ..
         } => {
+            let sid_str = session_id.to_string();
             match start_relay_session(app.clone(), session_id, relay_addr, relay_ticket, role).await
             {
                 Ok(active) => {
                     let state = app.state::<AppState>();
-                    let mut guard = state.active_session.lock().await;
-                    if let Some(prev) = guard.take() {
-                        prev.stop();
+                    let mut guard = state.sessions.lock().await;
+                    guard.insert(sid_str.clone(), active);
+                    if role == xisdesk_protocol::PeerRole::Controller {
+                        if let Ok(mut f) = state.focused_session_id.lock() {
+                            *f = Some(sid_str);
+                        }
                     }
-                    *guard = Some(active);
                 }
                 Err(err) => {
                     let _ = app.emit(
                         "session-status",
                         SessionStatusEvent {
+                            session_id: Some(sid_str),
                             state: "error".to_string(),
                             role: Some(role),
                             relay_addr: None,
@@ -515,6 +541,7 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
             let _ = app.emit(
                 "session-status",
                 SessionStatusEvent {
+                    session_id: None,
                     state: "error".to_string(),
                     role: None,
                     relay_addr: None,
@@ -614,25 +641,13 @@ async fn reject_incoming_session(
 
 #[tauri::command]
 async fn send_input_event(state: State<'_, AppState>, event: InputEvent) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_input_via_relay(&relay, &event).await
 }
 
 #[tauri::command]
 async fn select_remote_monitor(state: State<'_, AppState>, monitor_id: u32) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_control_via_relay(&relay, &SessionControlCommand::SelectMonitor { monitor_id }).await
 }
 
@@ -643,13 +658,7 @@ async fn set_stream_quality(
     jpeg_quality: u8,
     fps: u8,
 ) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_control_via_relay(
         &relay,
         &SessionControlCommand::SetQuality {
@@ -663,13 +672,7 @@ async fn set_stream_quality(
 
 #[tauri::command]
 async fn send_clipboard_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_clipboard_via_relay(&relay, text).await
 }
 
@@ -679,37 +682,19 @@ async fn send_file_over_session(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<String, String> {
-    let (relay, file_acks) = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => (session.relay.clone(), session.file_acks.clone()),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, file_acks) = get_focused_session_relay(&state).await?;
     send_file_via_relay(&app, &relay, &file_acks, &file_path).await
 }
 
 #[tauri::command]
 async fn request_remote_monitors(state: State<'_, AppState>) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_control_via_relay(&relay, &SessionControlCommand::RequestMonitors).await
 }
 
 #[tauri::command]
 async fn request_remote_keyframe(state: State<'_, AppState>) -> Result<(), String> {
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_control_via_relay(&relay, &SessionControlCommand::RequestKeyframe).await
 }
 
@@ -717,13 +702,20 @@ async fn request_remote_keyframe(state: State<'_, AppState>) -> Result<(), Strin
 /// Si no hay cambios pendientes, devuelve un buffer vacío (0 bytes) sin bloquear el hilo de UI.
 #[tauri::command]
 async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
+    let focused = state
+        .focused_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let tiles = {
-        let guard = state.active_session.lock().await;
-        guard
-            .as_ref()
-            .and_then(|session| {
-                session
-                    .pending_tiles
+        let guard = state.sessions.lock().await;
+        let session = focused
+            .as_deref()
+            .and_then(|id| guard.get(id))
+            .or_else(|| guard.values().next());
+        session
+            .and_then(|s| {
+                s.pending_tiles
                     .lock()
                     .ok()
                     .map(|mut g| std::mem::take(&mut *g))
@@ -740,10 +732,18 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
 
 #[tauri::command]
 async fn get_video_stats(state: State<'_, AppState>) -> Result<session_runner::VideoStats, String> {
-    let guard = state.active_session.lock().await;
-    Ok(guard
-        .as_ref()
-        .and_then(|session| session.video_stats.lock().ok().map(|s| s.clone()))
+    let focused = state
+        .focused_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let guard = state.sessions.lock().await;
+    let session = focused
+        .as_deref()
+        .and_then(|id| guard.get(id))
+        .or_else(|| guard.values().next());
+    Ok(session
+        .and_then(|s| s.video_stats.lock().ok().map(|v| v.clone()))
         .unwrap_or_default())
 }
 
@@ -752,11 +752,36 @@ async fn set_clipboard_sync_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let guard = state.active_session.lock().await;
-    if let Some(session) = guard.as_ref() {
+    let focused = state
+        .focused_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let guard = state.sessions.lock().await;
+    if let Some(session) = focused
+        .as_deref()
+        .and_then(|id| guard.get(id))
+        .or_else(|| guard.values().next())
+    {
         session
             .clipboard_enabled
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_focused_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    if let Ok(mut f) = state.focused_session_id.lock() {
+        *f = Some(session_id.clone());
+    }
+    let guard = state.sessions.lock().await;
+    if let Some(session) = guard.get(&session_id) {
+        let _ = send_control_via_relay(&session.relay, &SessionControlCommand::RequestMonitors).await;
+        let _ = send_control_via_relay(&session.relay, &SessionControlCommand::RequestKeyframe).await;
     }
     Ok(())
 }
@@ -777,13 +802,7 @@ async fn send_chat_message(
             .map_err(|_| "no se pudo acceder al estado de identidad".to_string())?;
         (guard.device_id.clone(), guard.display_name.clone())
     };
-    let relay = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => session.relay.clone(),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, _) = get_focused_session_relay(&state).await?;
     send_chat_via_relay(&relay, sender_id, sender_name, trimmed).await
 }
 
@@ -797,13 +816,7 @@ async fn send_file_bytes_over_session(
     let data = BASE64_STANDARD
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("archivo codificado inválido: {e}"))?;
-    let (relay, file_acks) = {
-        let guard = state.active_session.lock().await;
-        match guard.as_ref() {
-            Some(session) => (session.relay.clone(), session.file_acks.clone()),
-            None => return Err("no hay sesión remota activa".to_string()),
-        }
-    };
+    let (relay, file_acks) = get_focused_session_relay(&state).await?;
     send_file_bytes_via_relay(&app, &relay, &file_acks, file_name, data).await
 }
 
@@ -941,18 +954,42 @@ fn open_folder_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn disconnect_session(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn disconnect_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let target_id = session_id.or_else(|| {
+        state
+            .focused_session_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    });
     let session_opt = {
-        let mut guard = state.active_session.lock().await;
-        guard.take()
+        let mut guard = state.sessions.lock().await;
+        if let Some(ref tid) = target_id {
+            guard.remove(tid)
+        } else if let Some(first_key) = guard.keys().next().cloned() {
+            guard.remove(&first_key)
+        } else {
+            None
+        }
     };
+    let closed_id = session_opt.as_ref().map(|s| s.session_id.clone()).or(target_id);
     if let Some(session) = session_opt {
         send_bye_via_relay(&session.relay).await;
         session.stop();
     }
+    if let Ok(mut f) = state.focused_session_id.lock() {
+        if *f == closed_id {
+            *f = None;
+        }
+    }
     let _ = app.emit(
         "session-status",
         SessionStatusEvent {
+            session_id: closed_id,
             state: "closed".to_string(),
             role: None,
             relay_addr: None,
@@ -1170,7 +1207,8 @@ pub fn run() {
                 unattended_auth: Mutex::new(unattended_auth),
                 unattended_auth_path: auth_path,
                 signaling_tx: AsyncMutex::new(None),
-                active_session: AsyncMutex::new(None),
+                sessions: AsyncMutex::new(HashMap::new()),
+                focused_session_id: Mutex::new(None),
                 minimize_to_tray,
             });
             Ok(())
@@ -1223,6 +1261,7 @@ pub fn run() {
             install_from_server,
             check_for_update,
             install_update,
+            set_focused_session,
             get_default_paths,
             save_recording_file,
             save_screenshot_file,

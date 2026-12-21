@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="XisDesk">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22C55E"/>
+      <stop offset="55%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#14532D"/>
+    </linearGradient>
+    <linearGradient id="bgGlow" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.35"/>
+      <stop offset="60%" stop-color="#16A34A" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="whiteBar" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2F8EA"/>
+    </linearGradient>
+    <linearGradient id="mintBar" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#86EFAC"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#052E16" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle container (estilo moderno minimalista) -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGrad)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGlow)"/>
+  <rect x="30" y="30" width="452" height="452" rx="102" fill="none" stroke="#86EFAC" stroke-opacity="0.28" stroke-width="4"/>
+
+  <!-- Ondas sutiles de conexión remota -->
+  <g fill="none" stroke="#DCFCE7" stroke-linecap="round" stroke-opacity="0.32" stroke-width="10">
+    <path d="M 358 108 A 72 72 0 0 1 404 154"/>
+    <path d="M 378 82 A 104 104 0 0 1 430 134"/>
+  </g>
+
+  <!-- Emblema central: X formada por dos chevróns / cursores remotos superpuestos (inspiración AnyDesk) -->
+  <g filter="url(#softShadow)">
+    <!-- Chevrón izquierdo (entra hacia el centro = conexión entrante) -->
+    <path
+      d="M 118 148 L 194 148 L 284 256 L 194 364 L 118 364 L 208 256 Z"
+      fill="url(#whiteBar)"
+    />
+    <!-- Chevrón derecho superpuesto (sale hacia la derecha = control remoto) -->
+    <path
+      d="M 394 148 L 318 148 L 228 256 L 318 364 L 394 364 L 304 256 Z"
+      fill="url(#mintBar)"
+      fill-opacity="0.92"
+    />
+    <!-- Núcleo de enlace entre ambos equipos (nodo de conexión) -->
+    <rect x="234" y="234" width="44" height="44" rx="10" transform="rotate(45 256 256)" fill="#15803D"/>
+    <rect x="242" y="242" width="28" height="28" rx="6" transform="rotate(45 256 256)" fill="#FFFFFF"/>
+  </g>
+</svg>

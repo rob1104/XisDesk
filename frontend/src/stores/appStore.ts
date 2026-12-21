@@ -26,6 +26,7 @@ import {
   installUpdate,
   isTauriRuntime,
   registerDeviceOnline,
+  setFocusedSession,
   setMinimizeToTray,
   type AccountPublic,
   type AppConfig,
@@ -41,6 +42,12 @@ const LS_ACCOUNT_TOKEN = 'xisdesk_account_token'
 const LS_ACCOUNT_USER = 'xisdesk_account_user'
 const LS_RECENT_HOSTS = 'xisdesk_recent_hosts'
 const MAX_RECENT_HOSTS = 12
+
+export interface RemoteSessionTab {
+  sessionId: string
+  deviceId: string
+  label: string
+}
 
 export interface RecentHostRecord {
   device_id: string
@@ -88,6 +95,8 @@ export const useAppStore = defineStore('app', () => {
   const savedDevices = ref<SavedDeviceRecord[]>([])
   const recentHosts = ref<RecentHostRecord[]>(loadRecentHosts())
   const activeRemoteDeviceId = ref<string | null>(null)
+  const remoteTabs = ref<RemoteSessionTab[]>([])
+  const activeTabSessionId = ref<string | null>(null)
 
   const unattendedStatus = ref<UnattendedSecurityStatus>({
     password_configured: false,
@@ -446,6 +455,71 @@ export const useAppStore = defineStore('app', () => {
     persistRecentHosts()
   }
 
+  function resolveDeviceLabel(deviceId: string): string {
+    const clean = deviceId.replace(/\D/g, '')
+    const saved = savedDevices.value.find((d) => d.device_id === clean)
+    if (saved?.custom_name) return saved.custom_name
+    const recent = recentHosts.value.find((h) => h.device_id === clean)
+    if (recent?.custom_name) return recent.custom_name
+    if (clean.length === 9) {
+      return `${clean.slice(0, 3)} ${clean.slice(3, 6)} ${clean.slice(6, 9)}`
+    }
+    return deviceId || 'Sesión remota'
+  }
+
+  function openRemoteTab(sessionId: string, deviceId: string): RemoteSessionTab {
+    const cleanId = deviceId.replace(/\D/g, '') || deviceId
+    const existing = remoteTabs.value.find((t) => t.sessionId === sessionId)
+    if (existing) {
+      activeTabSessionId.value = existing.sessionId
+      activeRemoteDeviceId.value = existing.deviceId
+      return existing
+    }
+    const tab: RemoteSessionTab = {
+      sessionId,
+      deviceId: cleanId,
+      label: resolveDeviceLabel(cleanId),
+    }
+    remoteTabs.value = [...remoteTabs.value, tab]
+    activeTabSessionId.value = sessionId
+    activeRemoteDeviceId.value = cleanId
+    return tab
+  }
+
+  async function focusRemoteTab(sessionId: string): Promise<void> {
+    const tab = remoteTabs.value.find((t) => t.sessionId === sessionId)
+    if (!tab) return
+    activeTabSessionId.value = tab.sessionId
+    activeRemoteDeviceId.value = tab.deviceId
+    if (isTauriRuntime()) {
+      try {
+        await setFocusedSession(tab.sessionId)
+      } catch {
+        // ignorar si la sesión ya se está cerrando
+      }
+    }
+  }
+
+  /** Elimina la pestaña indicada y devuelve la siguiente pestaña a enfocar (o null si ya no quedan). */
+  function closeRemoteTab(sessionId: string): RemoteSessionTab | null {
+    const idx = remoteTabs.value.findIndex((t) => t.sessionId === sessionId)
+    if (idx === -1) {
+      return remoteTabs.value.find((t) => t.sessionId === activeTabSessionId.value) ?? null
+    }
+    const remaining = remoteTabs.value.filter((t) => t.sessionId !== sessionId)
+    remoteTabs.value = remaining
+    if (activeTabSessionId.value === sessionId) {
+      const next = remaining[Math.min(idx, remaining.length - 1)] ?? null
+      activeTabSessionId.value = next?.sessionId ?? null
+      activeRemoteDeviceId.value = next?.deviceId ?? null
+      if (next && isTauriRuntime()) {
+        void setFocusedSession(next.sessionId).catch(() => {})
+      }
+      return next
+    }
+    return remoteTabs.value.find((t) => t.sessionId === activeTabSessionId.value) ?? null
+  }
+
   return {
     brand,
     device,
@@ -463,6 +537,8 @@ export const useAppStore = defineStore('app', () => {
     savedDevices,
     recentHosts,
     activeRemoteDeviceId,
+    remoteTabs,
+    activeTabSessionId,
     unattendedStatus,
     availableGroups,
     accountDialogOpen,
@@ -497,6 +573,9 @@ export const useAppStore = defineStore('app', () => {
     recordRecentHost,
     updateRecentThumbnail,
     removeRecentHost,
+    openRemoteTab,
+    focusRemoteTab,
+    closeRemoteTab,
     checkUpdates,
     applyUpdate,
     initialize,
