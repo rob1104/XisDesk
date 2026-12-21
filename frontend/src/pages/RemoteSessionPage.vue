@@ -8,6 +8,7 @@ import { useAppStore } from '../stores/appStore'
 import {
   disconnectSession,
   fileToBase64,
+  getVideoStats,
   listenRemoteChat,
   listenRemoteClipboard,
   listenRemoteFrame,
@@ -27,6 +28,7 @@ import {
   type MonitorInfo,
   type MouseButton,
   type SpecialCombo,
+  type VideoStats,
 } from '../services/ipc'
 import { playChatChime } from '../utils/notifySound'
 
@@ -70,6 +72,7 @@ const frameDataUrl = ref<string | null>(null)
 const remoteWidth = ref(0)
 const remoteHeight = ref(0)
 const frameCount = ref(0)
+const videoStats = ref<VideoStats | null>(null)
 
 const unlisteners: UnlistenFn[] = []
 let lastMoveSent = 0
@@ -263,6 +266,11 @@ function startVideoRenderLoop(): void {
     if (!hasH264Frame.value && performance.now() - lastKfRetry >= 1500) {
       lastKfRetry = performance.now()
       void requestRemoteKeyframe().catch(() => {})
+      void getVideoStats()
+        .then((st) => {
+          videoStats.value = st
+        })
+        .catch(() => {})
     }
     if (!pullInFlight) {
       pullInFlight = true
@@ -897,6 +905,14 @@ function isMyMessage(msg: ChatMessage): boolean {
         <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 520px">
           Conéctate desde <strong>Nueva conexión</strong>, solicita acceso al ID remoto y espera a
           que el equipo anfitrión acepte la conexión.
+        </div>
+        <div v-if="videoStats" class="text-caption text-grey-6 q-mt-md mono-id">
+          H.264 · Chunks: {{ videoStats.chunks_rx }} · Frames: {{ videoStats.frames_completed }} ·
+          Decodificados: {{ videoStats.frames_decoded }} · Perdidos: {{ videoStats.frames_lost }}
+          <span v-if="videoStats.last_res"> · {{ videoStats.last_res }}</span>
+        </div>
+        <div v-if="videoStats?.last_error" class="text-caption text-negative q-mt-xs">
+          {{ videoStats.last_error }}
         </div>
       </div>
 

@@ -722,6 +722,15 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
 }
 
 #[tauri::command]
+async fn get_video_stats(state: State<'_, AppState>) -> Result<session_runner::VideoStats, String> {
+    let guard = state.active_session.lock().await;
+    Ok(guard
+        .as_ref()
+        .and_then(|session| session.video_stats.lock().ok().map(|s| s.clone()))
+        .unwrap_or_default())
+}
+
+#[tauri::command]
 async fn set_clipboard_sync_enabled(
     state: State<'_, AppState>,
     enabled: bool,
@@ -904,6 +913,7 @@ pub fn run() {
             request_remote_monitors,
             request_remote_keyframe,
             pull_latest_video_frame,
+            get_video_stats,
             set_stream_quality,
             set_clipboard_sync_enabled,
             send_clipboard_text,

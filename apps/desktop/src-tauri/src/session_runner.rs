@@ -49,6 +49,17 @@ pub struct LatestRgbaFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Estadísticas en vivo del flujo H.264 para diagnóstico inmediato en pantalla.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VideoStats {
+    pub chunks_rx: u64,
+    pub frames_completed: u64,
+    pub frames_lost: u64,
+    pub frames_decoded: u64,
+    pub last_error: String,
+    pub last_res: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteFrameEvent {
     pub jpeg_base64: String,
@@ -130,6 +141,7 @@ pub struct ActiveSession {
     pub role: PeerRole,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
+    pub video_stats: Arc<Mutex<VideoStats>>,
 }
 
 impl ActiveSession {
@@ -452,6 +464,7 @@ pub async fn start_relay_session(
     let clipboard_enabled = Arc::new(AtomicBool::new(true));
     let last_clip_hash = Arc::new(Mutex::new(String::new()));
     let latest_rgba = Arc::new(Mutex::new(None));
+    let video_stats = Arc::new(Mutex::new(VideoStats::default()));
 
     let _ = app.emit(
         "session-status",
@@ -488,6 +501,7 @@ pub async fn start_relay_session(
                 clipboard_enabled.clone(),
                 last_clip_hash,
                 latest_rgba.clone(),
+                video_stats.clone(),
             );
         }
     }
@@ -498,6 +512,7 @@ pub async fn start_relay_session(
         role,
         clipboard_enabled,
         latest_rgba,
+        video_stats,
     })
 }
 
@@ -611,10 +626,13 @@ fn spawn_host_loops(
                             "enviando keyframe H.264 IDR"
                         );
                     }
-                    for chunk in &chunks {
+                    for (idx, chunk) in chunks.iter().enumerate() {
                         if let Err(err) = relay_tx.send_opaque(chunk).await {
                             tracing::warn!(error = %err, "error al enviar chunk H.264 por relay");
                             break;
+                        }
+                        if idx % 2 == 1 {
+                            tokio::task::yield_now().await;
                         }
                     }
                 }
@@ -763,11 +781,20 @@ fn spawn_controller_loop(
     clipboard_enabled: Arc<AtomicBool>,
     last_clip_hash: Arc<Mutex<String>>,
     latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
+    video_stats: Arc<Mutex<VideoStats>>,
 ) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut reassembler = EncodedFrameReassembler::new();
-        let mut decoder_opt = OpenH264Decoder::new().ok();
+        let mut decoder_opt = match OpenH264Decoder::new() {
+            Ok(dec) => Some(dec),
+            Err(err) => {
+                if let Ok(mut st) = video_stats.lock() {
+                    st.last_error = err.to_string();
+                }
+                None
+            }
+        };
         let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
 
         if let Ok(req) = encode_tagged_json(
@@ -792,6 +819,16 @@ fn spawn_controller_loop(
                     match packet[0] {
                         RELAY_MSG_VIDEO_ENCODED_CHUNK => {
                             let res = reassembler.push_chunk(&packet);
+                            if let Ok(mut st) = video_stats.lock() {
+                                st.chunks_rx += 1;
+                                if res.packet_loss_detected {
+                                    st.frames_lost += 1;
+                                }
+                                if let Some(ref p) = res.completed {
+                                    st.frames_completed += 1;
+                                    st.last_res = format!("{}x{}", p.width, p.height);
+                                }
+                            }
                             if res.packet_loss_detected
                                 && last_kf_req.elapsed() >= Duration::from_millis(500)
                             {
@@ -815,9 +852,14 @@ fn spawn_controller_loop(
                                     .await;
 
                                     if let Ok((dec_back, out)) = decoded_res {
-                                        let need_kf = matches!(out, Err(_)) || !dec_back.has_keyframe();
+                                        let need_kf =
+                                            matches!(out, Err(_)) || !dec_back.has_keyframe();
                                         match out {
                                             Ok(Some(rgba_frame)) => {
+                                                if let Ok(mut st) = video_stats.lock() {
+                                                    st.frames_decoded += 1;
+                                                    st.last_error.clear();
+                                                }
                                                 if let Ok(mut g) = latest_rgba.lock() {
                                                     *g = Some(LatestRgbaFrame {
                                                         width: rgba_frame.width,
@@ -829,10 +871,15 @@ fn spawn_controller_loop(
                                             Ok(None) => {}
                                             Err(err) => {
                                                 tracing::warn!(error = %err, "error decodificando H.264, pidiendo IDR");
+                                                if let Ok(mut st) = video_stats.lock() {
+                                                    st.last_error = err.to_string();
+                                                }
                                             }
                                         }
                                         decoder_opt = Some(dec_back);
-                                        if need_kf && last_kf_req.elapsed() >= Duration::from_millis(500) {
+                                        if need_kf
+                                            && last_kf_req.elapsed() >= Duration::from_millis(500)
+                                        {
                                             last_kf_req = std::time::Instant::now();
                                             if let Ok(kf) = encode_tagged_json(
                                                 RELAY_MSG_SESSION_CONTROL,
