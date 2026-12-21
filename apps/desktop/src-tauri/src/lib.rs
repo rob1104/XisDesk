@@ -39,6 +39,8 @@ use crate::session_runner::{
 struct InstallStatus {
     is_portable: bool,
     minimize_to_tray: bool,
+    device_alias: Option<String>,
+    start_with_windows: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +93,10 @@ impl StoredUnattendedAuth {
 struct StoredAppSettings {
     #[serde(default = "default_true")]
     minimize_to_tray: bool,
+    #[serde(default)]
+    device_alias: Option<String>,
+    #[serde(default)]
+    start_with_windows: bool,
 }
 
 fn default_true() -> bool {
@@ -101,8 +107,23 @@ impl Default for StoredAppSettings {
     fn default() -> Self {
         Self {
             minimize_to_tray: true,
+            device_alias: None,
+            start_with_windows: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionHistoryEntry {
+    id: String,
+    session_id: String,
+    device_id: String,
+    label: String,
+    direction: String,
+    started_at: String,
+    ended_at: String,
+    duration_secs: u64,
+    end_reason: String,
 }
 
 impl StoredAppSettings {
@@ -137,8 +158,11 @@ pub struct AppState {
     pub keypair: DeviceKeypair,
     pub unattended_auth: Mutex<StoredUnattendedAuth>,
     pub unattended_auth_path: PathBuf,
+    pub app_settings: Mutex<StoredAppSettings>,
     pub settings_path: PathBuf,
     pub preferences_path: PathBuf,
+    pub recent_hosts_path: PathBuf,
+    pub history_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
     pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
     pub focused_session_id: Mutex<Option<String>>,
@@ -1086,21 +1110,121 @@ async fn move_window_next_monitor(window: tauri::WebviewWindow) -> Result<(), St
     Ok(())
 }
 
+fn write_text_file_with_parent(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(path, content).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "XisDesk";
+
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("no se pudo obtener exe: {e}"))?;
+        let value = format!("\"{}\" --minimized", exe.display());
+        let status = std::process::Command::new("reg")
+            .args([
+                "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &value, "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("no se pudo ejecutar reg.exe: {e}"))?;
+        if !status.success() {
+            return Err("Windows rechazó registrar el inicio automático".to_string());
+        }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_windows_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
 #[tauri::command]
 fn get_install_status(state: State<'_, AppState>) -> InstallStatus {
+    let settings = state
+        .app_settings
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     InstallStatus {
         is_portable: updater::detect_is_portable(),
         minimize_to_tray: state.minimize_to_tray.load(Ordering::SeqCst),
+        device_alias: settings.device_alias,
+        start_with_windows: settings.start_with_windows,
     }
 }
 
 #[tauri::command]
 fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.minimize_to_tray.store(enabled, Ordering::SeqCst);
-    let settings = StoredAppSettings {
-        minimize_to_tray: enabled,
+    let mut guard = state
+        .app_settings
+        .lock()
+        .map_err(|_| "no se pudo bloquear configuración".to_string())?;
+    guard.minimize_to_tray = enabled;
+    guard.save(&state.settings_path)
+}
+
+#[tauri::command]
+fn set_device_alias(
+    state: State<'_, AppState>,
+    alias: Option<String>,
+) -> Result<Option<String>, String> {
+    let normalized = match alias {
+        Some(raw) => {
+            let trimmed = raw.trim().to_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.len() < 3 || trimmed.len() > 32 {
+                    return Err("El alias debe tener entre 3 y 32 caracteres.".to_string());
+                }
+                if !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                {
+                    return Err(
+                        "El alias solo puede contener letras, números, punto (.), guion (-) o guion bajo (_)."
+                            .to_string(),
+                    );
+                }
+                Some(trimmed)
+            }
+        }
+        None => None,
     };
-    settings.save(&state.settings_path)
+    let mut guard = state
+        .app_settings
+        .lock()
+        .map_err(|_| "no se pudo bloquear configuración".to_string())?;
+    guard.device_alias = normalized.clone();
+    guard.save(&state.settings_path)?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn set_start_with_windows(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    apply_windows_autostart(enabled)?;
+    let mut guard = state
+        .app_settings
+        .lock()
+        .map_err(|_| "no se pudo bloquear configuración".to_string())?;
+    guard.start_with_windows = enabled;
+    guard.save(&state.settings_path)
 }
 
 #[tauri::command]
@@ -1110,12 +1234,43 @@ fn load_user_preferences(state: State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 fn save_user_preferences(state: State<'_, AppState>, json: String) -> Result<(), String> {
-    if let Some(parent) = state.preferences_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    std::fs::write(&state.preferences_path, json).map_err(|e| e.to_string())
+    write_text_file_with_parent(&state.preferences_path, &json)
+}
+
+#[tauri::command]
+fn load_recent_hosts(state: State<'_, AppState>) -> Option<String> {
+    std::fs::read_to_string(&state.recent_hosts_path).ok()
+}
+
+#[tauri::command]
+fn save_recent_hosts(state: State<'_, AppState>, json: String) -> Result<(), String> {
+    write_text_file_with_parent(&state.recent_hosts_path, &json)
+}
+
+#[tauri::command]
+fn load_session_history(state: State<'_, AppState>) -> Vec<SessionHistoryEntry> {
+    std::fs::read_to_string(&state.history_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<SessionHistoryEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn append_session_history(
+    state: State<'_, AppState>,
+    entry: SessionHistoryEntry,
+) -> Result<(), String> {
+    let mut items = load_session_history(state.clone());
+    items.retain(|existing| existing.session_id != entry.session_id || existing.direction != entry.direction);
+    items.insert(0, entry);
+    items.truncate(200);
+    let json = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
+    write_text_file_with_parent(&state.history_path, &json)
+}
+
+#[tauri::command]
+fn clear_session_history(state: State<'_, AppState>) -> Result<(), String> {
+    write_text_file_with_parent(&state.history_path, "[]")
 }
 
 #[tauri::command]
@@ -1210,6 +1365,8 @@ pub fn run() {
             let settings_path = config_file(app.handle(), "app_settings.json")?;
             let stored_settings = StoredAppSettings::load(&settings_path);
             let preferences_path = config_file(app.handle(), "user_preferences.json")?;
+            let recent_hosts_path = config_file(app.handle(), "recent_hosts.json")?;
+            let history_path = config_file(app.handle(), "session_history.json")?;
             let minimize_to_tray = Arc::new(AtomicBool::new(stored_settings.minimize_to_tray));
 
             tracing::info!(
@@ -1260,6 +1417,12 @@ pub fn run() {
             }
             let _ = tray_builder.build(app);
 
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
             app.manage(AppState {
                 brand,
                 config,
@@ -1267,8 +1430,11 @@ pub fn run() {
                 keypair,
                 unattended_auth: Mutex::new(unattended_auth),
                 unattended_auth_path: auth_path,
+                app_settings: Mutex::new(stored_settings),
                 settings_path,
                 preferences_path,
+                recent_hosts_path,
+                history_path,
                 signaling_tx: AsyncMutex::new(None),
                 sessions: AsyncMutex::new(HashMap::new()),
                 focused_session_id: Mutex::new(None),
@@ -1321,8 +1487,15 @@ pub fn run() {
             move_window_next_monitor,
             get_install_status,
             set_minimize_to_tray,
+            set_device_alias,
+            set_start_with_windows,
             load_user_preferences,
             save_user_preferences,
+            load_recent_hosts,
+            save_recent_hosts,
+            load_session_history,
+            append_session_history,
+            clear_session_history,
             install_from_server,
             check_for_update,
             install_update,

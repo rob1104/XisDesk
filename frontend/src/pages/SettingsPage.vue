@@ -438,6 +438,35 @@ function handleReset(): void {
               dense
               @update:model-value="(v) => store.toggleMinimizeToTray(Boolean(v))"
             />
+            <div class="q-mt-sm">
+              <q-checkbox
+                :model-value="store.startWithWindows"
+                label="Iniciar XisDesk automáticamente con Windows (minimizado en la bandeja)"
+                color="primary"
+                dense
+                @update:model-value="
+                  async (v) => {
+                    try {
+                      await store.toggleStartWithWindows(Boolean(v))
+                      $q.notify({
+                        type: 'positive',
+                        message: v
+                          ? 'Inicio automático con Windows activado'
+                          : 'Inicio automático con Windows desactivado',
+                      })
+                    } catch (err) {
+                      $q.notify({
+                        type: 'warning',
+                        message: err instanceof Error ? err.message : String(err),
+                      })
+                    }
+                  }
+                "
+              />
+              <div class="text-caption text-grey q-ml-lg">
+                Útil para acceso desatendido automático tras reiniciar el equipo.
+              </div>
+            </div>
           </div>
 
           <div>

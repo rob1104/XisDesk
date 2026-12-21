@@ -2,9 +2,6 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import MainLayout from '../layouts/MainLayout.vue'
 import HomePage from '../pages/HomePage.vue'
 import RemoteSessionPage from '../pages/RemoteSessionPage.vue'
-import DevicesPage from '../pages/DevicesPage.vue'
-import ContactsPage from '../pages/ContactsPage.vue'
-import RecentSessionsPage from '../pages/RecentSessionsPage.vue'
 import FileTransferPage from '../pages/FileTransferPage.vue'
 import SettingsPage from '../pages/SettingsPage.vue'
 import SecurityPage from '../pages/SecurityPage.vue'
@@ -26,21 +23,15 @@ const router = createRouter({
         },
         {
           path: 'devices',
-          name: 'devices',
-          component: DevicesPage,
-          meta: { title: 'Mis dispositivos' },
+          redirect: { path: '/', query: { tab: 'devices' } },
         },
         {
           path: 'contacts',
-          name: 'contacts',
-          component: ContactsPage,
-          meta: { title: 'Contactos' },
+          redirect: { path: '/', query: { tab: 'devices' } },
         },
         {
           path: 'recent',
-          name: 'recent',
-          component: RecentSessionsPage,
-          meta: { title: 'Sesiones recientes' },
+          redirect: { path: '/', query: { tab: 'recent' } },
         },
         {
           path: 'files',

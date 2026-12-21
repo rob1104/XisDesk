@@ -13,8 +13,10 @@ import {
   accountLogin,
   accountRegister,
   accountUpsertDevice,
+  appendSessionHistory,
   checkDevicesPresence,
   checkForUpdate,
+  clearSessionHistory,
   connectSignaling,
   fetchBrandConfig,
   fetchDeviceInfo,
@@ -25,13 +27,19 @@ import {
   installFromServer,
   installUpdate,
   isTauriRuntime,
+  loadRecentHosts as loadRecentHostsFromDisk,
+  loadSessionHistory,
   registerDeviceOnline,
+  saveRecentHosts,
+  setDeviceAlias,
   setFocusedSession,
   setMinimizeToTray,
+  setStartWithWindows,
   type AccountPublic,
   type AppConfig,
   type DeviceIdentity,
   type SavedDeviceRecord,
+  type SessionHistoryEntry,
   type SystemInfo,
   type UnattendedSecurityStatus,
   type UpdateCheckResult,
@@ -325,7 +333,12 @@ export const useAppStore = defineStore('app', () => {
         fetchDeviceInfo(),
         fetchSystemInfo(),
         fetchServiceEndpoints(),
-        getInstallStatus().catch(() => ({ is_portable: false, minimize_to_tray: true })),
+        getInstallStatus().catch(() => ({
+          is_portable: false,
+          minimize_to_tray: true,
+          device_alias: null,
+          start_with_windows: false,
+        })),
       ])
       brand.value = loadedBrand
       device.value = loadedDevice
@@ -333,6 +346,10 @@ export const useAppStore = defineStore('app', () => {
       config.value = loadedConfig
       isPortable.value = installSt.is_portable
       minimizeToTray.value = installSt.minimize_to_tray
+      deviceAlias.value = installSt.device_alias ?? null
+      startWithWindows.value = Boolean(installSt.start_with_windows)
+      void hydrateRecentHostsFromDisk()
+      void refreshSessionHistory()
       applyBrandCssVariables(loadedBrand)
       if (!localStorage.getItem('xisdesk_theme_mode')) {
         setTheme(loadedBrand.default_theme)
@@ -362,6 +379,13 @@ export const useAppStore = defineStore('app', () => {
   const devicePresence = ref<Record<string, boolean>>({})
   const isPortable = ref(false)
   const minimizeToTray = ref(true)
+  const deviceAlias = ref<string | null>(null)
+  const startWithWindows = ref(false)
+  const sessionHistory = ref<SessionHistoryEntry[]>([])
+  const activeHistoryStarts = new Map<
+    string,
+    { deviceId: string; label: string; direction: 'incoming' | 'outgoing'; startedAtMs: number; startedAtIso: string }
+  >()
   const installingApp = ref(false)
   let presenceTimer: ReturnType<typeof setInterval> | null = null
 
@@ -405,6 +429,78 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  async function updateDeviceAlias(alias: string | null): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      const cleaned = alias?.trim().toLowerCase() || null
+      deviceAlias.value = cleaned
+      return cleaned
+    }
+    const saved = await setDeviceAlias(alias)
+    deviceAlias.value = saved
+    return saved
+  }
+
+  async function toggleStartWithWindows(enabled: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await setStartWithWindows(enabled)
+    }
+    startWithWindows.value = enabled
+  }
+
+  async function refreshSessionHistory(): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      sessionHistory.value = await loadSessionHistory()
+    } catch {
+      // ignorar si aún no existe historial
+    }
+  }
+
+  function recordSessionStart(
+    sessionId: string,
+    deviceId: string,
+    direction: 'incoming' | 'outgoing',
+  ): void {
+    const cleanId = deviceId.replace(/\D/g, '') || deviceId
+    const label = cleanId ? resolveDeviceLabel(cleanId) : direction === 'incoming' ? 'Cliente remoto' : 'Equipo remoto'
+    activeHistoryStarts.set(sessionId, {
+      deviceId: cleanId,
+      label,
+      direction,
+      startedAtMs: Date.now(),
+      startedAtIso: new Date().toISOString(),
+    })
+  }
+
+  async function recordSessionEnd(sessionId: string, endReason: string): Promise<void> {
+    const started = activeHistoryStarts.get(sessionId)
+    if (!started) return
+    activeHistoryStarts.delete(sessionId)
+    const endedAtMs = Date.now()
+    const entry: SessionHistoryEntry = {
+      id: `${sessionId}-${endedAtMs}`,
+      session_id: sessionId,
+      device_id: started.deviceId,
+      label: started.label,
+      direction: started.direction,
+      started_at: started.startedAtIso,
+      ended_at: new Date(endedAtMs).toISOString(),
+      duration_secs: Math.max(1, Math.round((endedAtMs - started.startedAtMs) / 1000)),
+      end_reason: endReason,
+    }
+    sessionHistory.value = [entry, ...sessionHistory.value.filter((e) => e.id !== entry.id)].slice(0, 200)
+    if (isTauriRuntime()) {
+      await appendSessionHistory(entry).catch(() => {})
+    }
+  }
+
+  async function clearHistory(): Promise<void> {
+    sessionHistory.value = []
+    if (isTauriRuntime()) {
+      await clearSessionHistory().catch(() => {})
+    }
+  }
+
   async function installPortableApp(): Promise<void> {
     if (!isTauriRuntime()) return
     installingApp.value = true
@@ -415,17 +511,45 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  function persistRecentHosts(): void {
+  async function hydrateRecentHostsFromDisk(): Promise<void> {
+    if (!isTauriRuntime()) return
     try {
-      localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(recentHosts.value))
+      const raw = await loadRecentHostsFromDisk()
+      if (!raw) {
+        if (recentHosts.value.length > 0) {
+          void saveRecentHosts(JSON.stringify(recentHosts.value)).catch(() => {})
+        }
+        return
+      }
+      const parsed = JSON.parse(raw) as RecentHostRecord[]
+      if (Array.isArray(parsed)) {
+        recentHosts.value = parsed.slice(0, MAX_RECENT_HOSTS)
+        try {
+          localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(recentHosts.value))
+        } catch {
+          // ignorar cuota
+        }
+      }
     } catch {
-      // Si se llena el almacenamiento, conservar solo los 6 más recientes sin miniatura extra.
+      // mantener valor en memoria
+    }
+  }
+
+  function persistRecentHosts(): void {
+    const serialized = JSON.stringify(recentHosts.value)
+    try {
+      localStorage.setItem(LS_RECENT_HOSTS, serialized)
+    } catch {
+      // Si se llena localStorage, conservar solo los 6 más recientes sin miniatura extra.
       try {
         const trimmed = recentHosts.value.slice(0, 6).map((h) => ({ ...h, thumbnail: undefined }))
         localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(trimmed))
       } catch {
         // ignorar
       }
+    }
+    if (isTauriRuntime()) {
+      void saveRecentHosts(serialized).catch(() => {})
     }
   }
 
@@ -563,6 +687,9 @@ export const useAppStore = defineStore('app', () => {
     devicePresence,
     isPortable,
     minimizeToTray,
+    deviceAlias,
+    startWithWindows,
+    sessionHistory,
     installingApp,
     formattedDeviceId,
     identityUrl,
@@ -581,6 +708,12 @@ export const useAppStore = defineStore('app', () => {
     refreshPresence,
     isDeviceOnline,
     toggleMinimizeToTray,
+    updateDeviceAlias,
+    toggleStartWithWindows,
+    refreshSessionHistory,
+    recordSessionStart,
+    recordSessionEnd,
+    clearHistory,
     installPortableApp,
     recordRecentHost,
     updateRecentThumbnail,

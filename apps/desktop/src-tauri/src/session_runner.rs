@@ -965,6 +965,17 @@ fn spawn_host_loops(
                         }
                         RELAY_MSG_SESSION_BYE => {
                             stop_rx.store(true, Ordering::SeqCst);
+                            {
+                                let state = app_rx.state::<crate::AppState>();
+                                let mut guard = state.sessions.lock().await;
+                                guard.remove(&session_id);
+                                drop(guard);
+                                if let Ok(mut f) = state.focused_session_id.lock() {
+                                    if f.as_deref() == Some(session_id.as_str()) {
+                                        *f = None;
+                                    }
+                                }
+                            }
                             let _ = app_rx.emit(
                                 "session-status",
                                 SessionStatusEvent {
@@ -1160,6 +1171,17 @@ fn spawn_controller_loop(
                         }
                         RELAY_MSG_SESSION_BYE => {
                             stop_flag.store(true, Ordering::SeqCst);
+                            {
+                                let state = app.state::<crate::AppState>();
+                                let mut guard = state.sessions.lock().await;
+                                guard.remove(&session_id);
+                                drop(guard);
+                                if let Ok(mut f) = state.focused_session_id.lock() {
+                                    if f.as_deref() == Some(session_id.as_str()) {
+                                        *f = None;
+                                    }
+                                }
+                            }
                             let _ = app.emit(
                                 "session-status",
                                 SessionStatusEvent {

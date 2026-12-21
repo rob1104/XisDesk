@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useQuasar } from 'quasar'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useAppStore } from '../stores/appStore'
 import {
@@ -23,13 +23,72 @@ import {
 import { playChatChime } from '../utils/notifySound'
 
 const $q = useQuasar()
+const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 
 const remoteId = ref('')
-const activeTab = ref<'devices' | 'favorites' | 'recent'>(
-  store.accountUser ? 'devices' : 'recent',
+type HomeTab = 'devices' | 'favorites' | 'recent' | 'history'
+function resolveTabFromQuery(q: unknown): HomeTab {
+  if (q === 'devices' || q === 'favorites' || q === 'recent' || q === 'history') return q
+  return store.accountUser ? 'devices' : 'recent'
+}
+const activeTab = ref<HomeTab>(resolveTabFromQuery(route.query.tab))
+watch(
+  () => route.query.tab,
+  (q) => {
+    if (q) activeTab.value = resolveTabFromQuery(q)
+  },
 )
+
+// Alias legible de este equipo (estilo AnyDesk)
+const aliasDialogOpen = ref(false)
+const aliasInput = ref('')
+const aliasError = ref<string | null>(null)
+const aliasSaving = ref(false)
+
+function openAliasDialog(): void {
+  aliasInput.value = store.deviceAlias ?? ''
+  aliasError.value = null
+  aliasDialogOpen.value = true
+}
+
+async function submitAlias(): Promise<void> {
+  aliasError.value = null
+  aliasSaving.value = true
+  try {
+    const saved = await store.updateDeviceAlias(aliasInput.value.trim() || null)
+    aliasDialogOpen.value = false
+    $q.notify({
+      type: 'positive',
+      message: saved ? `Alias guardado: ${saved}` : 'Alias eliminado',
+    })
+  } catch (err) {
+    aliasError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    aliasSaving.value = false
+  }
+}
+
+function formatDuration(secs: number): string {
+  const s = Math.max(0, Math.round(secs))
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  if (m >= 60) {
+    const h = Math.floor(m / 60)
+    return `${h}h ${m % 60}m`
+  }
+  return `${m}m ${String(rem).padStart(2, '0')}s`
+}
+
+function formatDateTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString()
+  } catch {
+    return iso
+  }
+}
+
 const viewMode = ref<'grid' | 'list'>('grid')
 const selectedGroup = ref<string>('Todos')
 const searchQuery = ref('')
@@ -638,6 +697,33 @@ async function handleHostDisconnect(): Promise<void> {
                 />
               </div>
 
+              <div class="row items-center q-gutter-xs q-mt-xs">
+                <q-chip
+                  v-if="store.deviceAlias"
+                  dense
+                  clickable
+                  outline
+                  color="primary"
+                  icon="alternate_email"
+                  class="q-ma-none"
+                  @click="openAliasDialog"
+                >
+                  {{ store.deviceAlias }}
+                  <q-tooltip>Alias local · Clic para editar</q-tooltip>
+                </q-chip>
+                <q-btn
+                  v-else
+                  flat
+                  dense
+                  no-caps
+                  size="xs"
+                  icon="edit"
+                  color="primary"
+                  label="Asignar alias (ej. oficina.pc)"
+                  @click="openAliasDialog"
+                />
+              </div>
+
               <div class="text-caption text-grey q-mt-sm">
                 Comparte este ID con quien vaya a ayudarte. Solo podrán entrar si aceptas la
                 solicitud o usan tu contraseña desatendida.
@@ -785,11 +871,23 @@ async function handleHostDisconnect(): Promise<void> {
           <q-tab name="devices" label="Dispositivos" />
           <q-tab name="favorites" label="Favoritos" />
           <q-tab name="recent" label="Sesiones recientes" />
+          <q-tab name="history" label="Historial" />
         </q-tabs>
 
         <div class="row items-center q-gutter-sm">
+          <q-btn
+            v-if="activeTab === 'history' && store.sessionHistory.length > 0"
+            flat
+            dense
+            no-caps
+            size="sm"
+            color="negative"
+            icon="delete_sweep"
+            label="Limpiar historial"
+            @click="store.clearHistory()"
+          />
           <q-input
-            v-if="store.accountUser && activeTab !== 'recent'"
+            v-if="store.accountUser && activeTab !== 'recent' && activeTab !== 'history'"
             v-model="searchQuery"
             dense
             outlined
@@ -800,7 +898,7 @@ async function handleHostDisconnect(): Promise<void> {
           </q-input>
 
           <q-btn
-            v-if="store.accountUser"
+            v-if="store.accountUser && activeTab !== 'history'"
             unelevated
             dense
             no-caps
@@ -812,6 +910,7 @@ async function handleHostDisconnect(): Promise<void> {
           />
 
           <q-btn-toggle
+            v-if="activeTab !== 'history'"
             v-model="viewMode"
             dense
             flat
@@ -826,7 +925,12 @@ async function handleHostDisconnect(): Promise<void> {
 
       <!-- Filtros por grupo -->
       <div
-        v-if="store.accountUser && activeTab !== 'recent' && store.availableGroups.length > 0"
+        v-if="
+          store.accountUser &&
+          activeTab !== 'recent' &&
+          activeTab !== 'history' &&
+          store.availableGroups.length > 0
+        "
         class="row q-gutter-xs q-mb-md"
       >
         <q-chip
@@ -843,9 +947,60 @@ async function handleHostDisconnect(): Promise<void> {
         </q-chip>
       </div>
 
+      <!-- Estado: historial auditable de sesiones (funciona sin iniciar sesión) -->
+      <template v-if="activeTab === 'history'">
+        <q-card v-if="store.sessionHistory.length === 0" flat bordered class="q-pa-xl text-center">
+          <q-icon name="receipt_long" size="48px" color="grey-6" />
+          <div class="text-subtitle1 q-mt-sm">Sin historial de sesiones todavía</div>
+          <div class="text-body2 text-grey">
+            Cada conexión entrante o saliente se registrará aquí con fecha, duración y motivo de cierre.
+          </div>
+        </q-card>
+        <q-list v-else bordered separator class="rounded-borders">
+          <q-item v-for="entry in store.sessionHistory" :key="entry.id">
+            <q-item-section avatar>
+              <q-icon
+                :name="entry.direction === 'incoming' ? 'call_received' : 'call_made'"
+                :color="entry.direction === 'incoming' ? 'info' : 'positive'"
+              />
+            </q-item-section>
+            <q-item-section>
+              <q-item-label class="row items-center q-gutter-xs">
+                <span class="text-weight-medium">{{ entry.label }}</span>
+                <q-badge
+                  dense
+                  :color="entry.direction === 'incoming' ? 'info' : 'positive'"
+                  :label="entry.direction === 'incoming' ? 'Entrante' : 'Saliente'"
+                />
+              </q-item-label>
+              <q-item-label caption>
+                <span v-if="entry.device_id" class="mono-id q-mr-sm">{{ formatId(entry.device_id) }}</span>
+                <span>{{ formatDateTime(entry.started_at) }}</span>
+                <span class="q-mx-xs">·</span>
+                <span>{{ formatDuration(entry.duration_secs) }}</span>
+                <span class="q-mx-xs">·</span>
+                <span>{{ entry.end_reason }}</span>
+              </q-item-label>
+            </q-item-section>
+            <q-item-section v-if="entry.device_id" side>
+              <q-btn
+                flat
+                dense
+                no-caps
+                size="sm"
+                color="primary"
+                icon="play_arrow"
+                label="Conectar"
+                @click="connectToId(entry.device_id)"
+              />
+            </q-item-section>
+          </q-item>
+        </q-list>
+      </template>
+
       <!-- Estado: sin sesión de cuenta -->
       <q-card
-        v-if="activeTab !== 'recent' && !store.accountUser"
+        v-else-if="activeTab !== 'recent' && !store.accountUser"
         flat
         bordered
         class="q-pa-xl text-center"
@@ -1257,6 +1412,42 @@ async function handleHostDisconnect(): Promise<void> {
     </template>
 
     <!-- Diálogo: Guardar / Renombrar / Grupo -->
+    <!-- Diálogo: Editar alias legible de este equipo -->
+    <q-dialog v-model="aliasDialogOpen">
+      <q-card style="min-width: 380px">
+        <q-card-section>
+          <div class="text-h6">Alias de este equipo</div>
+          <div class="text-caption text-grey">
+            Asigna un nombre corto y fácil de recordar (ej. <code>oficina.pc</code> o
+            <code>soporte-caja1</code>). Déjalo vacío para eliminarlo.
+          </div>
+        </q-card-section>
+        <q-card-section class="column q-gutter-sm">
+          <q-input
+            v-model="aliasInput"
+            outlined
+            dense
+            autofocus
+            prefix="@"
+            label="Alias (3-32 caracteres)"
+            :error="Boolean(aliasError)"
+            :error-message="aliasError || undefined"
+            @keyup.enter="submitAlias"
+          />
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-md">
+          <q-btn flat label="Cancelar" v-close-popup />
+          <q-btn
+            unelevated
+            color="primary"
+            label="Guardar alias"
+            :loading="aliasSaving"
+            @click="submitAlias"
+          />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
     <q-dialog v-model="editDialogOpen">
       <q-card style="min-width: 390px">
         <q-card-section>

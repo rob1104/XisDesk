@@ -443,6 +443,20 @@ export async function listenRemoteChat(
 export interface InstallStatus {
   is_portable: boolean
   minimize_to_tray: boolean
+  device_alias?: string | null
+  start_with_windows?: boolean
+}
+
+export interface SessionHistoryEntry {
+  id: string
+  session_id: string
+  device_id: string
+  label: string
+  direction: 'incoming' | 'outgoing'
+  started_at: string
+  ended_at: string
+  duration_secs: number
+  end_reason: string
 }
 
 export async function checkDevicesPresence(
@@ -467,12 +481,40 @@ export async function setMinimizeToTray(enabled: boolean): Promise<void> {
   return invoke<void>('set_minimize_to_tray', { enabled })
 }
 
+export async function setDeviceAlias(alias: string | null): Promise<string | null> {
+  return invoke<string | null>('set_device_alias', { alias })
+}
+
+export async function setStartWithWindows(enabled: boolean): Promise<void> {
+  return invoke<void>('set_start_with_windows', { enabled })
+}
+
 export async function loadUserPreferences(): Promise<string | null> {
   return invoke<string | null>('load_user_preferences')
 }
 
 export async function saveUserPreferences(json: string): Promise<void> {
   return invoke<void>('save_user_preferences', { json })
+}
+
+export async function loadRecentHosts(): Promise<string | null> {
+  return invoke<string | null>('load_recent_hosts')
+}
+
+export async function saveRecentHosts(json: string): Promise<void> {
+  return invoke<void>('save_recent_hosts', { json })
+}
+
+export async function loadSessionHistory(): Promise<SessionHistoryEntry[]> {
+  return invoke<SessionHistoryEntry[]>('load_session_history')
+}
+
+export async function appendSessionHistory(entry: SessionHistoryEntry): Promise<void> {
+  return invoke<void>('append_session_history', { entry })
+}
+
+export async function clearSessionHistory(): Promise<void> {
+  return invoke<void>('clear_session_history')
 }
 
 export async function installFromServer(identityUrl?: string): Promise<void> {

@@ -41,7 +41,15 @@ async function closeTab(sessionId: string): Promise<void> {
 onMounted(async () => {
   if (!isTauriRuntime()) return
   unlistenSessionStatus = await listenSessionStatus((ev) => {
+    if (ev.session_id && ev.state === 'active') {
+      const direction = ev.role === 'host' ? 'incoming' : 'outgoing'
+      const peerId = ev.role === 'host' ? '' : (store.activeRemoteDeviceId ?? '')
+      store.recordSessionStart(ev.session_id, peerId, direction)
+    }
     if (ev.state === 'remote_disconnected' && ev.role === 'host') {
+      if (ev.session_id) {
+        void store.recordSessionEnd(ev.session_id, 'Cliente desconectado')
+      }
       hostDisconnectMessage.value =
         ev.detail || 'El cliente remoto se desconectó y finalizó la sesión.'
       hostDisconnectTime.value = new Date().toLocaleTimeString()
@@ -56,11 +64,20 @@ onMounted(async () => {
       }
       return
     }
+    if (ev.session_id && ev.state === 'closed') {
+      void store.recordSessionEnd(ev.session_id, 'Finalizada localmente')
+    }
     if (
       ev.session_id &&
       (ev.state === 'remote_disconnected' || ev.state === 'closed' || ev.state === 'error') &&
       ev.role !== 'host'
     ) {
+      if (ev.state !== 'closed') {
+        void store.recordSessionEnd(
+          ev.session_id,
+          ev.state === 'remote_disconnected' ? 'Anfitrión desconectado' : 'Error de conexión',
+        )
+      }
       const wasActive = store.activeTabSessionId === ev.session_id
       const next = store.closeRemoteTab(ev.session_id)
       if (wasActive && !next && route.path === '/remote') {

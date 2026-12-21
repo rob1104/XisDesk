@@ -83,6 +83,21 @@ const remoteWidth = ref(0)
 const remoteHeight = ref(0)
 const frameCount = ref(0)
 const liveFps = ref(0)
+const shortcutsDialogOpen = ref(false)
+const qualityHealth = computed<'good' | 'fair' | 'poor'>(() => {
+  if (liveFps.value >= 18) return 'good'
+  if (liveFps.value >= 9) return 'fair'
+  return 'poor'
+})
+function optimizeForSpeed(): void {
+  qualityPreset.value = 'low'
+  void applyQuality()
+  $q.notify({
+    type: 'info',
+    icon: 'speed',
+    message: 'Calidad optimizada para velocidad y baja latencia.',
+  })
+}
 const videoStats = ref<VideoStats | null>(null)
 const disconnectedTitle = ref<string | null>(null)
 const disconnectedDetail = ref<string | null>(null)
@@ -1305,11 +1320,31 @@ function isMyMessage(msg: ChatMessage): boolean {
         class="toolbar-drag-spacer col row items-center justify-center no-wrap"
         @mousedown="handleBarDrag"
       >
-        <span v-if="remoteWidth > 0" class="toolbar-telemetry">
-          {{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·
+        <span v-if="remoteWidth > 0" class="toolbar-telemetry row items-center no-wrap q-gutter-x-xs">
+          <span
+            class="quality-dot"
+            :class="`quality-dot--${qualityHealth}`"
+          />
+          <span>{{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·</span>
           <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
             {{ hasH264Frame ? 'Tiles HD' : 'JPEG' }}
           </span>
+          <q-btn
+            v-if="liveFps > 0 && liveFps < 10 && qualityPreset !== 'low'"
+            unelevated
+            dense
+            no-caps
+            size="xs"
+            color="warning"
+            text-color="dark"
+            icon="speed"
+            label="Optimizar"
+            class="q-ml-xs q-px-xs"
+            @mousedown.stop
+            @click.stop="optimizeForSpeed"
+          >
+            <q-tooltip>Red lenta detectada · Optimizar para velocidad</q-tooltip>
+          </q-btn>
         </span>
       </div>
 
@@ -1427,6 +1462,19 @@ function isMyMessage(msg: ChatMessage): boolean {
             </q-item>
           </q-list>
         </q-btn-dropdown>
+
+        <q-btn
+          flat
+          dense
+          round
+          size="sm"
+          color="grey-3"
+          icon="keyboard"
+          aria-label="Atajos y paleta rápida"
+          @click="shortcutsDialogOpen = true"
+        >
+          <q-tooltip>Atajos de teclado y paleta rápida</q-tooltip>
+        </q-btn>
 
         <q-separator vertical dark inset class="q-mx-xs" />
 
@@ -1635,10 +1683,94 @@ function isMyMessage(msg: ChatMessage): boolean {
         />
       </div>
     </div>
+
+    <!-- Paleta rápida y atajos de teclado de la sesión remota -->
+    <q-dialog v-model="shortcutsDialogOpen">
+      <q-card style="min-width: 390px">
+        <q-card-section class="row items-center justify-between">
+          <div>
+            <div class="text-h6">Atajos y paleta rápida</div>
+            <div class="text-caption text-grey">
+              Acciones frecuentes para controlar el equipo remoto sin buscar en menús.
+            </div>
+          </div>
+          <q-btn flat dense round icon="close" v-close-popup />
+        </q-card-section>
+        <q-separator />
+        <q-list dense separator>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('ctrl_alt_del', 'Ctrl+Alt+Supr')">
+            <q-item-section avatar><q-icon name="security" size="18px" /></q-item-section>
+            <q-item-section>Enviar Ctrl + Alt + Supr</q-item-section>
+            <q-item-section side><q-badge color="grey-8" label="Ctrl+Alt+Supr" /></q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('ctrl_shift_esc', 'Ctrl+Shift+Esc')">
+            <q-item-section avatar><q-icon name="monitoring" size="18px" /></q-item-section>
+            <q-item-section>Administrador de tareas</q-item-section>
+            <q-item-section side><q-badge color="grey-8" label="Ctrl+Shift+Esc" /></q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('alt_tab', 'Alt+Tab')">
+            <q-item-section avatar><q-icon name="tab" size="18px" /></q-item-section>
+            <q-item-section>Cambiar ventana</q-item-section>
+            <q-item-section side><q-badge color="grey-8" label="Alt+Tab" /></q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="sendSpecialCombo('win_lock', 'Win+L')">
+            <q-item-section avatar><q-icon name="lock" size="18px" /></q-item-section>
+            <q-item-section>Bloquear equipo remoto</q-item-section>
+            <q-item-section side><q-badge color="grey-8" label="Win+L" /></q-item-section>
+          </q-item>
+          <q-separator />
+          <q-item clickable v-close-popup @click="toggleFullscreen">
+            <q-item-section avatar><q-icon name="fullscreen" size="18px" /></q-item-section>
+            <q-item-section>Alternar pantalla completa</q-item-section>
+            <q-item-section side><q-badge color="grey-8" label="F11" /></q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="takeScreenshot">
+            <q-item-section avatar><q-icon name="photo_camera" size="18px" /></q-item-section>
+            <q-item-section>Capturar pantalla (.png)</q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="toggleRecording">
+            <q-item-section avatar><q-icon name="fiber_manual_record" size="18px" color="negative" /></q-item-section>
+            <q-item-section>{{ isRecording ? 'Detener grabación' : 'Grabar sesión (.webm)' }}</q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="toggleChat">
+            <q-item-section avatar><q-icon name="chat" size="18px" /></q-item-section>
+            <q-item-section>Abrir / cerrar chat</q-item-section>
+          </q-item>
+          <q-item clickable v-close-popup @click="optimizeForSpeed">
+            <q-item-section avatar><q-icon name="speed" size="18px" color="warning" /></q-item-section>
+            <q-item-section>Optimizar calidad para velocidad</q-item-section>
+          </q-item>
+          <q-separator />
+          <q-item clickable v-close-popup @click="handleDisconnect">
+            <q-item-section avatar><q-icon name="call_end" size="18px" color="negative" /></q-item-section>
+            <q-item-section class="text-negative">Desconectar sesión actual</q-item-section>
+          </q-item>
+        </q-list>
+      </q-card>
+    </q-dialog>
   </div>
 </template>
 
 <style scoped>
+.quality-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.quality-dot--good {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.75);
+}
+.quality-dot--fair {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
+}
+.quality-dot--poor {
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.75);
+}
 .remote-shell {
   position: relative;
   display: flex;
