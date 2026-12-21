@@ -15,7 +15,8 @@ pub const CODEC_TYPE_H264: u8 = 1;
 /// Bandera en `flags` que indica frame clave (IDR / I-frame).
 pub const ENCODED_FLAG_KEYFRAME: u8 = 0x01;
 /// Tamaño máximo de carga útil por fragmento UDP de video comprimido.
-pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 48_000;
+/// `1200` bytes evita la fragmentación IP (MTU 1500 / PPPoE 1492) y reduce drásticamente pérdidas en Internet.
+pub const ENCODED_VIDEO_CHUNK_SIZE: usize = 1_200;
 /// Encabezado binario compacto:
 /// `[tag:1][frame_id:4][chunk_idx:2][total_chunks:2][codec_type:1][flags:1][width:2][height:2][timestamp_ms:8]` = 23 bytes.
 pub const ENCODED_CHUNK_HEADER_LEN: usize = 23;

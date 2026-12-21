@@ -91,13 +91,13 @@ struct HostStreamSettings {
 
 impl HostStreamSettings {
     fn to_h264(&self) -> H264EncoderSettings {
-        // Mapear calidad (35..=92) a bitrate adaptativo (1.2 Mbps .. 10 Mbps) para contenido de escritorio.
+        // Bitrates equilibrados para escritorio H.264 (ScreenContentRealTime): texto nítido sin saturar UDP.
         let bitrate_kbps = match (self.max_width, self.jpeg_quality) {
-            (0, _) => 8_000,
-            (w, _) if w >= 1920 => 5_500,
-            (w, _) if w >= 1440 => 3_500,
-            (_, q) if q >= 75 => 2_500,
-            _ => 1_500,
+            (0, _) => 4_000,
+            (w, _) if w >= 1920 => 3_000,
+            (w, _) if w >= 1440 => 2_200,
+            (_, q) if q >= 75 => 1_600,
+            _ => 1_200,
         };
         H264EncoderSettings {
             max_width: self.max_width,
@@ -582,21 +582,35 @@ fn spawn_host_loops(
 
             match frame_res {
                 Ok(Ok(Some((hash, encoded)))) => {
+                    if encoded.data.is_empty() {
+                        continue;
+                    }
                     last_hash = hash;
-                    if encoded.header.keyframe {
+                    let is_kf = encoded.header.keyframe;
+                    if is_kf {
                         last_keyframe = std::time::Instant::now();
                     }
                     frame_id = frame_id.wrapping_add(1);
                     let video_pkt = EncodedVideoPacket {
                         frame_id,
                         codec_type: CODEC_TYPE_H264,
-                        is_keyframe: encoded.header.keyframe,
+                        is_keyframe: is_kf,
                         width: encoded.header.width,
                         height: encoded.header.height,
                         timestamp_ms: encoded.header.timestamp_us / 1_000,
                         payload: encoded.data,
                     };
                     let chunks = split_encoded_video_into_chunks(&video_pkt);
+                    if is_kf {
+                        tracing::info!(
+                            frame_id,
+                            w = video_pkt.width,
+                            h = video_pkt.height,
+                            bytes = video_pkt.payload.len(),
+                            chunks = chunks.len(),
+                            "enviando keyframe H.264 IDR"
+                        );
+                    }
                     for chunk in &chunks {
                         if let Err(err) = relay_tx.send_opaque(chunk).await {
                             tracing::warn!(error = %err, "error al enviar chunk H.264 por relay");
@@ -801,14 +815,30 @@ fn spawn_controller_loop(
                                     .await;
 
                                     if let Ok((dec_back, out)) = decoded_res {
+                                        let need_kf = matches!(out, Err(_)) || !dec_back.has_keyframe();
+                                        match out {
+                                            Ok(Some(rgba_frame)) => {
+                                                if let Ok(mut g) = latest_rgba.lock() {
+                                                    *g = Some(LatestRgbaFrame {
+                                                        width: rgba_frame.width,
+                                                        height: rgba_frame.height,
+                                                        rgba: rgba_frame.data,
+                                                    });
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "error decodificando H.264, pidiendo IDR");
+                                            }
+                                        }
                                         decoder_opt = Some(dec_back);
-                                        if let Ok(Some(rgba_frame)) = out {
-                                            if let Ok(mut g) = latest_rgba.lock() {
-                                                *g = Some(LatestRgbaFrame {
-                                                    width: rgba_frame.width,
-                                                    height: rgba_frame.height,
-                                                    rgba: rgba_frame.data,
-                                                });
+                                        if need_kf && last_kf_req.elapsed() >= Duration::from_millis(500) {
+                                            last_kf_req = std::time::Instant::now();
+                                            if let Ok(kf) = encode_tagged_json(
+                                                RELAY_MSG_SESSION_CONTROL,
+                                                &SessionControlCommand::RequestKeyframe,
+                                            ) {
+                                                let _ = relay.send_opaque(&kf).await;
                                             }
                                         }
                                     } else {

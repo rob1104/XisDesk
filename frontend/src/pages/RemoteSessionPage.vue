@@ -257,12 +257,27 @@ function captureCanvasThumbnail(sourceCanvas: HTMLCanvasElement): void {
 function startVideoRenderLoop(): void {
   if (renderLoopActive) return
   renderLoopActive = true
+  let lastKfRetry = performance.now()
   const tick = () => {
     if (!renderLoopActive) return
+    if (!hasH264Frame.value && performance.now() - lastKfRetry >= 1500) {
+      lastKfRetry = performance.now()
+      void requestRemoteKeyframe().catch(() => {})
+    }
     if (!pullInFlight) {
       pullInFlight = true
       void pullLatestVideoFrame()
-        .then((buf) => {
+        .then((raw) => {
+          if (!raw) return
+          let buf: ArrayBuffer | null = null
+          if (raw instanceof ArrayBuffer) {
+            buf = raw
+          } else if (ArrayBuffer.isView(raw)) {
+            const viewBytes = raw as Uint8Array
+            const copy = new Uint8Array(viewBytes.byteLength)
+            copy.set(new Uint8Array(viewBytes.buffer, viewBytes.byteOffset, viewBytes.byteLength))
+            buf = copy.buffer
+          }
           if (!buf || buf.byteLength < 8) return
           const view = new DataView(buf)
           const w = view.getUint32(0, true)
@@ -287,7 +302,9 @@ function startVideoRenderLoop(): void {
           ctx.putImageData(new ImageData(rgba, w, h), 0, 0)
           captureCanvasThumbnail(canvas)
         })
-        .catch(() => {})
+        .catch((err) => {
+          console.warn('Error obteniendo frame H.264:', err)
+        })
         .finally(() => {
           pullInFlight = false
         })

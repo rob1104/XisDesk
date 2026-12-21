@@ -175,10 +175,16 @@ impl OpenH264Decoder {
             return Ok(None);
         }
 
-        let maybe_yuv = self
-            .decoder
-            .decode(payload)
-            .map_err(|e| CaptureError::Codec(format!("error decodificando H.264: {e}")))?;
+        let maybe_yuv = match self.decoder.decode(payload) {
+            Ok(yuv) => yuv,
+            Err(e) => {
+                // Si falla un frame, exigir un nuevo IDR para evitar pantalla congelada o negra.
+                self.has_keyframe = false;
+                return Err(CaptureError::Codec(format!(
+                    "error decodificando H.264: {e}"
+                )));
+            }
+        };
 
         let Some(yuv) = maybe_yuv else {
             return Ok(None);
