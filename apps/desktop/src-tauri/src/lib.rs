@@ -701,20 +701,29 @@ async fn request_remote_keyframe(state: State<'_, AppState>) -> Result<(), Strin
     send_control_via_relay(&relay, &SessionControlCommand::RequestKeyframe).await
 }
 
-/// Devuelve el último frame `RGBA8` decodificado en binario crudo `[width:4 LE][height:4 LE][rgba...]`.
-/// Si no hay frame nuevo, devuelve un buffer vacío (0 bytes) sin bloquear el hilo de UI.
+/// Devuelve el lote pendiente de tiles JPEG (`magic = 'T'`) en binario crudo sin Base64 ni JSON.
+/// Si no hay cambios pendientes, devuelve un buffer vacío (0 bytes) sin bloquear el hilo de UI.
 #[tauri::command]
 async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let frame_opt = {
+    let tiles = {
         let guard = state.active_session.lock().await;
         guard
             .as_ref()
-            .and_then(|session| session.latest_rgba.lock().ok().and_then(|mut g| g.take()))
+            .and_then(|session| {
+                session
+                    .pending_tiles
+                    .lock()
+                    .ok()
+                    .map(|mut g| std::mem::take(&mut *g))
+            })
+            .unwrap_or_default()
     };
-    match frame_opt {
-        Some(frame) => Ok(tauri::ipc::Response::new(frame.ipc_packet)),
-        None => Ok(tauri::ipc::Response::new(Vec::<u8>::new())),
+    if tiles.is_empty() {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     }
+    Ok(tauri::ipc::Response::new(
+        xisdesk_capture::pack_tiles_for_ipc(&tiles),
+    ))
 }
 
 #[tauri::command]

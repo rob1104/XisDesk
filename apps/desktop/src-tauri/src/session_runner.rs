@@ -19,15 +19,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
-use xisdesk_capture::codec::H264EncoderSettings;
 use xisdesk_capture::{
-    encode_raw_frame_hq_jpeg, fast_frame_hash, split_encoded_video_into_chunks,
-    split_video_into_chunks, unpack_relay_video_packet, CaptureBackend, EncodedFrameReassembler,
-    EncodedVideoPacket, MonitorInfo, OpenH264Decoder, OpenH264Encoder, SessionControlCommand,
-    VideoFrameReassembler, CODEC_TYPE_H264, RELAY_MSG_CHAT, RELAY_MSG_CLIPBOARD_TEXT,
-    RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST,
-    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_ENCODED_CHUNK,
-    RELAY_MSG_VIDEO_JPEG,
+    unpack_relay_video_packet, unpack_tile_packet, CaptureBackend, MonitorInfo,
+    SessionControlCommand, TileEncoder, TilePacket, VideoFrameReassembler, RELAY_MSG_CHAT,
+    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
+    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+    RELAY_MSG_VIDEO_TILE,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, FileTransferMessage, TransferReceiver};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -39,15 +36,8 @@ use xisdesk_security::sha256_hex;
 const DEFAULT_MAX_JPEG_WIDTH: u32 = 0; // 0 = resolución nativa completa
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_FPS: u8 = 30;
-const KEYFRAME_INTERVAL: Duration = Duration::from_millis(2_500);
 const UDP_FILE_CHUNK_SIZE: usize = 48_000; // Binario crudo sin expansión JSON
 const FILE_BIN_HEADER_LEN: usize = 25; // [tag:1][transfer_id:16][offset:8]
-
-/// Último frame `RGBA8` decodificado en el cliente en formato IPC listo `[width:4 LE][height:4 LE][rgba...]`.
-#[derive(Debug, Clone)]
-pub struct LatestRgbaFrame {
-    pub ipc_packet: Vec<u8>,
-}
 
 /// Estadísticas en vivo del flujo H.264 para diagnóstico inmediato en pantalla.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -98,25 +88,6 @@ struct HostStreamSettings {
     max_width: u32,
     jpeg_quality: u8,
     fps: u8,
-    use_jpeg_fallback: bool,
-}
-
-impl HostStreamSettings {
-    fn to_h264(&self) -> H264EncoderSettings {
-        // Bitrates equilibrados para escritorio H.264 (ScreenContentRealTime): texto nítido con IDRs compactos.
-        let bitrate_kbps = match (self.max_width, self.jpeg_quality) {
-            (0, _) => 2_800,
-            (w, _) if w >= 1920 => 2_200,
-            (w, _) if w >= 1440 => 1_600,
-            (_, q) if q >= 75 => 1_200,
-            _ => 1_000,
-        };
-        H264EncoderSettings {
-            max_width: self.max_width,
-            bitrate_kbps,
-            fps: self.fps.clamp(5, 60),
-        }
-    }
 }
 
 impl Default for HostStreamSettings {
@@ -126,7 +97,6 @@ impl Default for HostStreamSettings {
             max_width: DEFAULT_MAX_JPEG_WIDTH,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             fps: DEFAULT_FPS,
-            use_jpeg_fallback: false,
         }
     }
 }
@@ -142,7 +112,7 @@ pub struct ActiveSession {
     pub relay: Arc<RelayClient>,
     pub role: PeerRole,
     pub clipboard_enabled: Arc<AtomicBool>,
-    pub latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
+    pub pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
     pub video_stats: Arc<Mutex<VideoStats>>,
 }
 
@@ -465,7 +435,7 @@ pub async fn start_relay_session(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let clipboard_enabled = Arc::new(AtomicBool::new(true));
     let last_clip_hash = Arc::new(Mutex::new(String::new()));
-    let latest_rgba = Arc::new(Mutex::new(None));
+    let pending_tiles = Arc::new(Mutex::new(Vec::<TilePacket>::new()));
     let video_stats = Arc::new(Mutex::new(VideoStats::default()));
 
     let _ = app.emit(
@@ -502,7 +472,7 @@ pub async fn start_relay_session(
                 stop_flag.clone(),
                 clipboard_enabled.clone(),
                 last_clip_hash,
-                latest_rgba.clone(),
+                pending_tiles.clone(),
                 video_stats.clone(),
             );
         }
@@ -513,7 +483,7 @@ pub async fn start_relay_session(
         relay,
         role,
         clipboard_enabled,
-        latest_rgba,
+        pending_tiles,
         video_stats,
     })
 }
@@ -561,8 +531,9 @@ fn spawn_host_loops(
         }
     });
 
-    // Tarea de captura y codificación H.264 (OpenH264 ScreenContentRealTime) fuera del runtime async.
-    // El canal de ratón y teclado corre en una tarea independiente para nunca bloquearse detrás del video.
+    // Tarea de captura y codificación Dirty-Tile JPEG (`160×160`) fuera del runtime async.
+    // Solo se codifican y transmiten los bloques que cambiaron (3-15 KB por frame típico),
+    // manteniendo el canal de ratón y teclado en una tarea totalmente independiente.
     let relay_tx = relay.clone();
     let stop_tx = stop_flag.clone();
     let app_tx = app.clone();
@@ -570,79 +541,25 @@ fn spawn_host_loops(
     let kf_tx = keyframe_requested.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
-        let mut encoder = OpenH264Encoder::new(HostStreamSettings::default().to_h264());
-        let mut frame_id: u32 = 0;
-        let mut last_hash: u64 = 0;
-        let mut last_keyframe = std::time::Instant::now() - Duration::from_secs(10);
-
-        enum HostEncodedOutput {
-            H264 {
-                hash: u64,
-                is_kf: bool,
-                width: u32,
-                height: u32,
-                timestamp_ms: u64,
-                data: Vec<u8>,
-            },
-            Jpeg {
-                hash: u64,
-                width: u32,
-                height: u32,
-                jpeg: Vec<u8>,
-            },
-        }
+        let mut tile_encoder = TileEncoder::new();
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
             let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
             let target_fps = current.fps.clamp(5, 60);
-            let prev_hash = last_hash;
-            let periodic_idr = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
-            let want_idr = kf_tx.swap(false, Ordering::SeqCst) || periodic_idr;
+            let want_full = kf_tx.swap(false, Ordering::SeqCst);
 
             let work = tokio::task::spawn_blocking(move || {
                 let _ = capture.select_monitor(current.selected_monitor);
                 let res = capture.capture_frame().map(|raw| {
-                    let hash = fast_frame_hash(&raw);
-                    if !want_idr && hash == prev_hash {
-                        return Ok(None);
-                    }
-                    if current.use_jpeg_fallback {
-                        return encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality)
-                            .map(|jpeg| {
-                                Some(HostEncodedOutput::Jpeg {
-                                    hash,
-                                    width: raw.width,
-                                    height: raw.height,
-                                    jpeg,
-                                })
-                            });
-                    }
-                    encoder.update_settings(current.to_h264());
-                    match encoder.encode_frame(&raw, want_idr) {
-                        Ok(encoded) => Ok(Some(HostEncodedOutput::H264 {
-                            hash,
-                            is_kf: encoded.header.keyframe,
-                            width: encoded.header.width,
-                            height: encoded.header.height,
-                            timestamp_ms: encoded.header.timestamp_us / 1_000,
-                            data: encoded.data,
-                        })),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "OpenH264 falló, usando respaldo JPEG HD");
-                            encode_raw_frame_hq_jpeg(&raw, current.max_width, current.jpeg_quality)
-                                .map(|jpeg| {
-                                    Some(HostEncodedOutput::Jpeg {
-                                        hash,
-                                        width: raw.width,
-                                        height: raw.height,
-                                        jpeg,
-                                    })
-                                })
-                        }
-                    }
+                    tile_encoder.encode_dirty_tiles(
+                        &raw,
+                        current.max_width,
+                        current.jpeg_quality,
+                        want_full,
+                    )
                 });
-                (capture, encoder, res)
+                (capture, tile_encoder, res)
             })
             .await;
 
@@ -650,77 +567,22 @@ fn spawn_host_loops(
                 break;
             };
             capture = cap_back;
-            encoder = enc_back;
+            tile_encoder = enc_back;
 
-            let mut sent_keyframe = false;
             match frame_res {
-                Ok(Ok(Some(HostEncodedOutput::H264 {
-                    hash,
-                    is_kf,
-                    width,
-                    height,
-                    timestamp_ms,
-                    data,
-                }))) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    last_hash = hash;
-                    if is_kf {
-                        last_keyframe = std::time::Instant::now();
-                        sent_keyframe = true;
-                    }
-                    frame_id = frame_id.wrapping_add(1);
-                    let video_pkt = EncodedVideoPacket {
-                        frame_id,
-                        codec_type: CODEC_TYPE_H264,
-                        is_keyframe: is_kf,
-                        width,
-                        height,
-                        timestamp_ms,
-                        payload: data,
-                    };
-                    let chunks = split_encoded_video_into_chunks(&video_pkt);
-                    if is_kf {
-                        tracing::info!(
-                            frame_id,
-                            w = video_pkt.width,
-                            h = video_pkt.height,
-                            bytes = video_pkt.payload.len(),
-                            chunks = chunks.len(),
-                            "enviando keyframe H.264 IDR"
-                        );
-                    }
-                    for (idx, chunk) in chunks.iter().enumerate() {
-                        if let Err(err) = relay_tx.send_opaque(chunk).await {
-                            tracing::warn!(error = %err, "error al enviar chunk H.264 por relay");
+                Ok(Ok(tiles)) => {
+                    for (idx, tile_pkt) in tiles.iter().enumerate() {
+                        if let Err(err) = relay_tx.send_opaque(tile_pkt).await {
+                            tracing::warn!(error = %err, "error al enviar tile JPEG por relay");
                             break;
                         }
-                        if idx % 16 == 15 {
+                        if idx % 8 == 7 {
                             tokio::task::yield_now().await;
                         }
                     }
                 }
-                Ok(Ok(Some(HostEncodedOutput::Jpeg {
-                    hash,
-                    width,
-                    height,
-                    jpeg,
-                }))) => {
-                    last_hash = hash;
-                    last_keyframe = std::time::Instant::now();
-                    frame_id = frame_id.wrapping_add(1);
-                    let chunks = split_video_into_chunks(frame_id, width, height, &jpeg);
-                    for chunk in &chunks {
-                        if let Err(err) = relay_tx.send_opaque(chunk).await {
-                            tracing::warn!(error = %err, "error al enviar chunk JPEG por relay");
-                            break;
-                        }
-                    }
-                }
-                Ok(Ok(None)) => {}
                 Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "error al codificar frame de video");
+                    tracing::warn!(error = %err, "error al codificar tiles JPEG");
                 }
                 Err(err) => {
                     let _ = app_tx.emit(
@@ -736,11 +598,8 @@ fn spawn_host_loops(
                 }
             }
 
-            let target_interval = if sent_keyframe {
-                Duration::from_millis((1000u64 / u64::from(target_fps)).max(16))
-            } else {
-                Duration::from_millis((1000u64 / u64::from(target_fps)).max(10))
-            };
+            let target_interval =
+                Duration::from_millis((1000u64 / u64::from(target_fps)).max(10));
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
@@ -814,14 +673,8 @@ fn spawn_host_loops(
                                         }
                                         keyframe_requested.store(true, Ordering::SeqCst);
                                     }
-                                    SessionControlCommand::RequestKeyframe => {
-                                        keyframe_requested.store(true, Ordering::SeqCst);
-                                    }
-                                    SessionControlCommand::SetVideoCodec { codec } => {
-                                        if let Ok(mut g) = settings.lock() {
-                                            g.use_jpeg_fallback =
-                                                codec.eq_ignore_ascii_case("jpeg");
-                                        }
+                                    SessionControlCommand::RequestKeyframe
+                                    | SessionControlCommand::SetVideoCodec { .. } => {
                                         keyframe_requested.store(true, Ordering::SeqCst);
                                     }
                                 }
@@ -872,62 +725,12 @@ fn spawn_controller_loop(
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_clip_hash: Arc<Mutex<String>>,
-    latest_rgba: Arc<Mutex<Option<LatestRgbaFrame>>>,
+    pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
     video_stats: Arc<Mutex<VideoStats>>,
 ) {
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
-        let mut reassembler = EncodedFrameReassembler::new();
         let mut jpeg_reassembler = VideoFrameReassembler::new();
-        let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
-        let need_kf_flag = Arc::new(AtomicBool::new(false));
-
-        // Hilo dedicado de decodificación H.264 para que el bucle UDP (`recv_opaque`)
-        // jamás se bloquee 20-40 ms mientras OpenH264 decodifica y convierte YUV -> RGBA.
-        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<EncodedVideoPacket>(4);
-        let stop_dec = stop_flag.clone();
-        let rgba_dec = latest_rgba.clone();
-        let stats_dec = video_stats.clone();
-        let need_kf_dec = need_kf_flag.clone();
-        std::thread::spawn(move || {
-            let mut decoder = match OpenH264Decoder::new() {
-                Ok(dec) => dec,
-                Err(err) => {
-                    if let Ok(mut st) = stats_dec.lock() {
-                        st.last_error = err.to_string();
-                    }
-                    return;
-                }
-            };
-            while !stop_dec.load(Ordering::SeqCst) {
-                let Ok(pkt) = dec_rx.recv() else {
-                    break;
-                };
-                match decoder.decode_to_ipc_packet(&pkt.payload, pkt.is_keyframe) {
-                    Ok(Some((_w, _h, ipc_packet))) => {
-                        if let Ok(mut st) = stats_dec.lock() {
-                            st.frames_decoded += 1;
-                            st.last_error.clear();
-                        }
-                        if let Ok(mut g) = rgba_dec.lock() {
-                            *g = Some(LatestRgbaFrame { ipc_packet });
-                        }
-                    }
-                    Ok(None) => {
-                        if !decoder.has_keyframe() {
-                            need_kf_dec.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "error decodificando H.264, pidiendo IDR");
-                        if let Ok(mut st) = stats_dec.lock() {
-                            st.last_error = err.to_string();
-                        }
-                        need_kf_dec.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
-        });
 
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
@@ -942,11 +745,9 @@ fn spawn_controller_loop(
             let _ = relay.send_opaque(&kf).await;
         }
 
-        // Segundo intento rápido (450 ms) y watchdog de respaldo JPEG automático a los 4.5 s
-        // si por pérdida extrema UDP no se logró decodificar ningún IDR H.264.
+        // Segundo intento rápido (450 ms) por si el Host terminó de registrarse en el Relay justo después.
         let relay_kf_warmup = relay.clone();
         let stop_kf_warmup = stop_flag.clone();
-        let stats_watchdog = video_stats.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(450)).await;
             if stop_kf_warmup.load(Ordering::SeqCst) {
@@ -964,75 +765,40 @@ fn spawn_controller_loop(
             ) {
                 let _ = relay_kf_warmup.send_opaque(&kf).await;
             }
-            tokio::time::sleep(Duration::from_millis(4_000)).await;
-            if stop_kf_warmup.load(Ordering::SeqCst) {
-                return;
-            }
-            let decoded = stats_watchdog
-                .lock()
-                .map(|s| s.frames_decoded)
-                .unwrap_or(0);
-            if decoded == 0 {
-                tracing::warn!(
-                    "0 frames H.264 decodificados tras 4.5s; activando respaldo automático JPEG HD"
-                );
-                if let Ok(cmd) = encode_tagged_json(
-                    RELAY_MSG_SESSION_CONTROL,
-                    &SessionControlCommand::SetVideoCodec {
-                        codec: "jpeg".to_string(),
-                    },
-                ) {
-                    let _ = relay_kf_warmup.send_opaque(&cmd).await;
-                }
-            }
         });
 
         while !stop_flag.load(Ordering::SeqCst) {
-            if need_kf_flag.swap(false, Ordering::SeqCst)
-                && last_kf_req.elapsed() >= Duration::from_millis(500)
-            {
-                last_kf_req = std::time::Instant::now();
-                if let Ok(kf) = encode_tagged_json(
-                    RELAY_MSG_SESSION_CONTROL,
-                    &SessionControlCommand::RequestKeyframe,
-                ) {
-                    let _ = relay.send_opaque(&kf).await;
-                }
-            }
-
             match relay.recv_opaque(Duration::from_millis(250)).await {
                 Ok(packet) => {
                     if packet.is_empty() {
                         continue;
                     }
                     match packet[0] {
-                        RELAY_MSG_VIDEO_ENCODED_CHUNK => {
-                            let res = reassembler.push_chunk(&packet);
-                            if let Ok(mut st) = video_stats.lock() {
-                                st.chunks_rx += 1;
-                                if res.packet_loss_detected {
-                                    st.frames_lost += 1;
-                                }
-                                if let Some(ref p) = res.completed {
+                        RELAY_MSG_VIDEO_TILE => {
+                            if let Some(tile) = unpack_tile_packet(&packet) {
+                                if let Ok(mut st) = video_stats.lock() {
+                                    st.chunks_rx += 1;
                                     st.frames_completed += 1;
-                                    st.last_res = format!("{}x{}", p.width, p.height);
+                                    st.frames_decoded += 1;
+                                    st.last_res = format!("{}x{} Tiles", tile.canvas_w, tile.canvas_h);
                                 }
-                            }
-                            if res.packet_loss_detected
-                                && last_kf_req.elapsed() >= Duration::from_millis(500)
-                            {
-                                last_kf_req = std::time::Instant::now();
-                                if let Ok(kf) = encode_tagged_json(
-                                    RELAY_MSG_SESSION_CONTROL,
-                                    &SessionControlCommand::RequestKeyframe,
-                                ) {
-                                    let _ = relay.send_opaque(&kf).await;
-                                }
-                            }
-                            if let Some(encoded_pkt) = res.completed {
-                                if dec_tx.try_send(encoded_pkt).is_err() {
-                                    // Si el decodificador va saturado, pedir IDR limpio en vez de acumular latencia.
-                                    need_kf_flag.store(true, Ordering::SeqCst);
+                                if let Ok(mut q) = pending_tiles.lock() {
+                                    // Si cambió la resolución (ej. cambio de monitor), descartar tiles previos.
+                                    if let Some(first) = q.first() {
+                                        if first.canvas_w != tile.canvas_w
+                                            || first.canvas_h != tile.canvas_h
+                                        {
+                                            q.clear();
+                                        }
+                                    }
+                                    // Deduplicar por (x, y) para que nunca se acumulen tiles obsoletos.
+                                    if let Some(existing) =
+                                        q.iter_mut().find(|t| t.x == tile.x && t.y == tile.y)
+                                    {
+                                        *existing = tile;
+                                    } else {
+                                        q.push(tile);
+                                    }
                                 }
                             }
                         }

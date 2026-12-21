@@ -293,7 +293,7 @@ function startVideoRenderLoop(): void {
     if (!pullInFlight) {
       pullInFlight = true
       void pullLatestVideoFrame()
-        .then((raw) => {
+        .then(async (raw) => {
           if (!raw) return
           let buf: ArrayBuffer | null = null
           if (raw instanceof ArrayBuffer) {
@@ -306,33 +306,76 @@ function startVideoRenderLoop(): void {
           } else if (Array.isArray(raw)) {
             buf = new Uint8Array(raw as number[]).buffer
           }
-          if (!buf || buf.byteLength < 8) return
+          if (!buf || buf.byteLength < 7) return
+          const bytes = new Uint8Array(buf)
           const view = new DataView(buf)
-          const w = view.getUint32(0, true)
-          const h = view.getUint32(4, true)
-          const expected = 8 + w * h * 4
-          if (w === 0 || h === 0 || buf.byteLength < expected) return
 
-          hasH264Frame.value = true
-          remoteWidth.value = w
-          remoteHeight.value = h
-          frameCount.value += 1
-          fpsFramesSinceTick += 1
+          // Lote de Dirty-Tiles JPEG (magic = 0x54 'T'): decodificación nativa paralela en WebView2.
+          if (bytes[0] === 0x54) {
+            const cw = view.getUint16(1, true)
+            const ch = view.getUint16(3, true)
+            const count = view.getUint16(5, true)
+            if (cw === 0 || ch === 0 || count === 0) return
 
-          const canvas = canvasEl.value
-          if (!canvas) return
-          if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w
-            canvas.height = h
+            const jobs: Array<{
+              x: number
+              y: number
+              w: number
+              h: number
+              bmpPromise: Promise<ImageBitmap>
+            }> = []
+            let off = 7
+            for (let i = 0; i < count; i++) {
+              if (off + 12 > buf.byteLength) break
+              const x = view.getUint16(off, true)
+              const y = view.getUint16(off + 2, true)
+              const tw = view.getUint16(off + 4, true)
+              const th = view.getUint16(off + 6, true)
+              const jlen = view.getUint32(off + 8, true)
+              off += 12
+              if (off + jlen > buf.byteLength) break
+              const slice = bytes.subarray(off, off + jlen)
+              off += jlen
+              const blob = new Blob([slice], { type: 'image/jpeg' })
+              jobs.push({ x, y, w: tw, h: th, bmpPromise: createImageBitmap(blob) })
+            }
+            if (jobs.length === 0) return
+
+            const bitmaps = await Promise.all(jobs.map((j) => j.bmpPromise))
+            hasH264Frame.value = true
+            remoteWidth.value = cw
+            remoteHeight.value = ch
+            frameCount.value += 1
+            fpsFramesSinceTick += 1
+
+            const canvas = canvasEl.value
+            if (!canvas) {
+              for (const b of bitmaps) b.close()
+              return
+            }
+            if (canvas.width !== cw || canvas.height !== ch) {
+              canvas.width = cw
+              canvas.height = ch
+            }
+            const ctx = canvas.getContext('2d')
+            if (!ctx) {
+              for (const b of bitmaps) b.close()
+              return
+            }
+            for (let i = 0; i < bitmaps.length; i++) {
+              const job = jobs[i]
+              const bmp = bitmaps[i]
+              if (job && bmp) {
+                ctx.drawImage(bmp, job.x, job.y, job.w, job.h)
+                bmp.close()
+              }
+            }
+            captureCanvasThumbnail(canvas)
+            return
           }
-          const ctx = canvas.getContext('2d')
-          if (!ctx) return
-          const rgba = new Uint8ClampedArray(buf, 8, w * h * 4)
-          ctx.putImageData(new ImageData(rgba, w, h), 0, 0)
-          captureCanvasThumbnail(canvas)
         })
         .catch((err) => {
-          console.warn('Error obteniendo frame H.264:', err)
+          console.warn('Error obteniendo tiles JPEG:', err)
         })
         .finally(() => {
           pullInFlight = false
@@ -782,7 +825,7 @@ function isMyMessage(msg: ChatMessage): boolean {
       <span v-if="remoteWidth > 0" class="text-caption text-grey-4 q-mr-sm gt-xs">
         {{ remoteWidth }}×{{ remoteHeight }} · {{ liveFps }} fps ·
         <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
-          {{ hasH264Frame ? 'H.264' : 'JPEG' }}
+          {{ hasH264Frame ? 'Tiles HD' : 'JPEG' }}
         </span>
       </span>
 

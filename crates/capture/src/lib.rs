@@ -3,6 +3,7 @@
 
 pub mod codec;
 pub mod jpeg_codec;
+pub mod tile_codec;
 
 pub use codec::{
     raw_to_i420, split_encoded_video_into_chunks, EncodedFrameReassembler, EncodedVideoPacket,
@@ -15,6 +16,10 @@ pub use jpeg_codec::{
     VideoFrameReassembler, ALL_MONITORS_ID, MAX_UDP_JPEG_PACKET_LEN, RELAY_MSG_CHAT,
     RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
     RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG,
+};
+pub use tile_codec::{
+    pack_tiles_for_ipc, unpack_tile_packet, TileEncoder, TilePacket, IPC_TILE_BATCH_MAGIC,
+    RELAY_MSG_VIDEO_TILE, TILE_HEADER_LEN, TILE_SIZE,
 };
 
 use serde::{Deserialize, Serialize};
