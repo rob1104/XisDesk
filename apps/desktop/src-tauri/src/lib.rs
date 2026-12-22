@@ -1349,7 +1349,20 @@ pub fn run() {
         )
         .try_init();
 
+    // Tras una actualización portable in-place, dar un breve margen para que
+    // el proceso anterior termine y libere el bloqueo de instancia única.
+    if std::env::args().any(|a| a == "--updated") {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .setup(|app| {
             updater::cleanup_old_portable_exe();
             let brand = BrandConfig::default();

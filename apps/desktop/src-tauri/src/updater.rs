@@ -158,7 +158,10 @@ fn replace_portable_in_place(app: &AppHandle, bytes: &[u8]) -> Result<(), String
         return Err(format!("no se pudo activar la nueva versión: {e}"));
     }
 
-    match std::process::Command::new(&current_exe).spawn() {
+    match std::process::Command::new(&current_exe)
+        .arg("--updated")
+        .spawn()
+    {
         Ok(_) => {
             app.exit(0);
             Ok(())
@@ -238,7 +241,11 @@ pub async fn install_update_impl(
             .map_err(|e| format!("no se pudo guardar la actualización en Descargas: {e}"))?;
 
         // Ejecutar el nuevo binario/instalador directamente; si el sistema lo bloquea, abrir la carpeta.
-        match std::process::Command::new(&target_exe).spawn() {
+        let mut cmd = std::process::Command::new(&target_exe);
+        if is_portable {
+            cmd.arg("--updated");
+        }
+        match cmd.spawn() {
             Ok(_) => {
                 app.exit(0);
                 Ok(())
