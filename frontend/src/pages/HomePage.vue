@@ -1246,8 +1246,21 @@ async function handleHostDisconnect(): Promise<void> {
           class="col-12 col-sm-6 col-md-4 col-lg-3"
         >
           <q-card flat bordered class="device-card">
-            <div class="device-banner row items-start justify-between q-pa-sm">
-              <div class="row items-center q-gutter-x-xs">
+            <div
+              class="recent-thumb-wrap cursor-pointer relative-position"
+              @click="connectToId(dev.device_id)"
+            >
+              <img
+                v-if="store.getDeviceThumbnail(dev.device_id)"
+                :src="store.getDeviceThumbnail(dev.device_id)"
+                :alt="dev.custom_name"
+                class="recent-thumb-img"
+              />
+              <div v-else class="device-banner flex flex-center">
+                <q-icon name="desktop_windows" size="34px" color="white" style="opacity: 0.75" />
+              </div>
+
+              <div class="row items-center q-gutter-x-xs absolute-top-left q-ma-xs">
                 <span
                   class="presence-dot presence-dot--card"
                   :class="
@@ -1270,11 +1283,14 @@ async function handleHostDisconnect(): Promise<void> {
                 </span>
                 <q-badge color="dark" :label="dev.group_name" />
               </div>
+
               <q-btn
                 flat
                 dense
                 round
                 size="sm"
+                class="absolute-top-right q-ma-xs"
+                style="background: rgba(0, 0, 0, 0.35)"
                 :icon="dev.favorite ? 'star' : 'star_border'"
                 :color="dev.favorite ? 'amber' : 'white'"
                 @click.stop="toggleFavorite(dev)"
@@ -1325,15 +1341,26 @@ async function handleHostDisconnect(): Promise<void> {
       <q-list v-else bordered separator class="rounded-borders">
         <q-item v-for="dev in filteredDevices" :key="dev.device_id" clickable>
           <q-item-section avatar>
-            <q-btn
-              flat
-              dense
-              round
-              size="sm"
-              :icon="dev.favorite ? 'star' : 'star_border'"
-              :color="dev.favorite ? 'amber' : 'grey'"
-              @click.stop="toggleFavorite(dev)"
-            />
+            <div class="row items-center no-wrap q-gutter-x-xs">
+              <q-btn
+                flat
+                dense
+                round
+                size="sm"
+                :icon="dev.favorite ? 'star' : 'star_border'"
+                :color="dev.favorite ? 'amber' : 'grey'"
+                @click.stop="toggleFavorite(dev)"
+              />
+              <img
+                v-if="store.getDeviceThumbnail(dev.device_id)"
+                :src="store.getDeviceThumbnail(dev.device_id)"
+                alt=""
+                class="autocomplete-thumb"
+              />
+              <div v-else class="autocomplete-thumb autocomplete-thumb--empty flex flex-center">
+                <q-icon name="desktop_windows" size="16px" color="grey-5" />
+              </div>
+            </div>
           </q-item-section>
           <q-item-section @click="connectToId(dev.device_id)">
             <q-item-label class="text-weight-medium">{{ dev.custom_name }}</q-item-label>
@@ -1643,7 +1670,7 @@ async function handleHostDisconnect(): Promise<void> {
   border-color: var(--brand-primary);
 }
 .device-banner {
-  height: 92px;
+  height: 100%;
   background: linear-gradient(135deg, #14532d 0%, #16a34a 55%, #2563eb 100%);
 }
 .recent-thumb-wrap {

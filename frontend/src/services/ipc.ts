@@ -516,6 +516,14 @@ export async function saveRecentHosts(json: string): Promise<void> {
   return invoke<void>('save_recent_hosts', { json })
 }
 
+export async function loadDeviceThumbnails(): Promise<string | null> {
+  return invoke<string | null>('load_device_thumbnails')
+}
+
+export async function saveDeviceThumbnails(json: string): Promise<void> {
+  return invoke<void>('save_device_thumbnails', { json })
+}
+
 export async function loadSessionHistory(): Promise<SessionHistoryEntry[]> {
   return invoke<SessionHistoryEntry[]>('load_session_history')
 }

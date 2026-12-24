@@ -164,6 +164,7 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub preferences_path: PathBuf,
     pub recent_hosts_path: PathBuf,
+    pub device_thumbnails_path: PathBuf,
     pub history_path: PathBuf,
     pub saved_passwords_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
@@ -1279,6 +1280,16 @@ fn save_recent_hosts(state: State<'_, AppState>, json: String) -> Result<(), Str
 }
 
 #[tauri::command]
+fn load_device_thumbnails(state: State<'_, AppState>) -> Option<String> {
+    std::fs::read_to_string(&state.device_thumbnails_path).ok()
+}
+
+#[tauri::command]
+fn save_device_thumbnails(state: State<'_, AppState>, json: String) -> Result<(), String> {
+    write_text_file_with_parent(&state.device_thumbnails_path, &json)
+}
+
+#[tauri::command]
 fn load_session_history(state: State<'_, AppState>) -> Vec<SessionHistoryEntry> {
     std::fs::read_to_string(&state.history_path)
         .ok()
@@ -1535,6 +1546,7 @@ pub fn run() {
             let stored_settings = StoredAppSettings::load(&settings_path);
             let preferences_path = config_file(app.handle(), "user_preferences.json")?;
             let recent_hosts_path = config_file(app.handle(), "recent_hosts.json")?;
+            let device_thumbnails_path = config_file(app.handle(), "device_thumbnails.json")?;
             let history_path = config_file(app.handle(), "session_history.json")?;
             let saved_passwords_path = config_file(app.handle(), "saved_passwords.json")?;
             let minimize_to_tray = Arc::new(AtomicBool::new(stored_settings.minimize_to_tray));
@@ -1609,6 +1621,7 @@ pub fn run() {
                 settings_path,
                 preferences_path,
                 recent_hosts_path,
+                device_thumbnails_path,
                 history_path,
                 saved_passwords_path,
                 signaling_tx: AsyncMutex::new(None),
@@ -1691,6 +1704,8 @@ pub fn run() {
             save_user_preferences,
             load_recent_hosts,
             save_recent_hosts,
+            load_device_thumbnails,
+            save_device_thumbnails,
             load_session_history,
             append_session_history,
             clear_session_history,

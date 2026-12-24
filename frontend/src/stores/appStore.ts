@@ -30,9 +30,11 @@ import {
   installUpdate,
   isTauriRuntime,
   listSavedPasswordHosts,
+  loadDeviceThumbnails as loadDeviceThumbnailsFromDisk,
   loadRecentHosts as loadRecentHostsFromDisk,
   loadSessionHistory,
   registerDeviceOnline,
+  saveDeviceThumbnails,
   saveHostPassword,
   saveRecentHosts,
   setDeviceAlias,
@@ -53,6 +55,7 @@ const LS_SERVER_HOST = 'xisdesk_server_host'
 const LS_ACCOUNT_TOKEN = 'xisdesk_account_token'
 const LS_ACCOUNT_USER = 'xisdesk_account_user'
 const LS_RECENT_HOSTS = 'xisdesk_recent_hosts'
+const LS_DEVICE_THUMBNAILS = 'xisdesk_device_thumbnails'
 const MAX_RECENT_HOSTS = 12
 
 export interface RemoteSessionTab {
@@ -76,6 +79,19 @@ function loadRecentHosts(): RecentHostRecord[] {
     return Array.isArray(parsed) ? (parsed as RecentHostRecord[]) : []
   } catch {
     return []
+  }
+}
+
+function loadDeviceThumbnailsLocal(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LS_DEVICE_THUMBNAILS)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, string>)
+      : {}
+  } catch {
+    return {}
   }
 }
 
@@ -111,6 +127,7 @@ export const useAppStore = defineStore('app', () => {
   )
   const savedDevices = ref<SavedDeviceRecord[]>([])
   const recentHosts = ref<RecentHostRecord[]>(loadRecentHosts())
+  const deviceThumbnails = ref<Record<string, string>>(loadDeviceThumbnailsLocal())
   const activeRemoteDeviceId = ref<string | null>(null)
   const remoteTabs = ref<RemoteSessionTab[]>([])
   const activeTabSessionId = ref<string | null>(null)
@@ -353,6 +370,7 @@ export const useAppStore = defineStore('app', () => {
       deviceAlias.value = installSt.device_alias ?? null
       startWithWindows.value = Boolean(installSt.start_with_windows)
       void hydrateRecentHostsFromDisk()
+      void hydrateDeviceThumbnailsFromDisk()
       void refreshSessionHistory()
       void refreshSavedPasswordHosts()
       applyBrandCssVariables(loadedBrand)
@@ -575,6 +593,15 @@ export const useAppStore = defineStore('app', () => {
       const parsed = JSON.parse(raw) as RecentHostRecord[]
       if (Array.isArray(parsed)) {
         recentHosts.value = parsed.slice(0, MAX_RECENT_HOSTS)
+        // Sembrar miniaturas existentes de recientes en el mapa persistente de Dispositivos.
+        let seeded = false
+        for (const r of recentHosts.value) {
+          if (r.thumbnail && !deviceThumbnails.value[r.device_id]) {
+            deviceThumbnails.value[r.device_id] = r.thumbnail
+            seeded = true
+          }
+        }
+        if (seeded) persistDeviceThumbnails()
         try {
           localStorage.setItem(LS_RECENT_HOSTS, JSON.stringify(recentHosts.value))
         } catch {
@@ -584,6 +611,59 @@ export const useAppStore = defineStore('app', () => {
     } catch {
       // mantener valor en memoria
     }
+  }
+
+  async function hydrateDeviceThumbnailsFromDisk(): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      const raw = await loadDeviceThumbnailsFromDisk()
+      if (!raw) {
+        // Migrar miniaturas que ya existan en recientes o localStorage hacia disco.
+        let seeded = false
+        for (const r of recentHosts.value) {
+          if (r.thumbnail && !deviceThumbnails.value[r.device_id]) {
+            deviceThumbnails.value[r.device_id] = r.thumbnail
+            seeded = true
+          }
+        }
+        if (seeded || Object.keys(deviceThumbnails.value).length > 0) {
+          void saveDeviceThumbnails(JSON.stringify(deviceThumbnails.value)).catch(() => {})
+        }
+        return
+      }
+      const parsed = JSON.parse(raw) as Record<string, string>
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        deviceThumbnails.value = { ...deviceThumbnails.value, ...parsed }
+        try {
+          localStorage.setItem(LS_DEVICE_THUMBNAILS, JSON.stringify(deviceThumbnails.value))
+        } catch {
+          // ignorar cuota si hay muchos equipos
+        }
+      }
+    } catch {
+      // mantener valor en memoria
+    }
+  }
+
+  function persistDeviceThumbnails(): void {
+    const serialized = JSON.stringify(deviceThumbnails.value)
+    try {
+      localStorage.setItem(LS_DEVICE_THUMBNAILS, serialized)
+    } catch {
+      // ignorar cuota de localStorage: en disco (app_config_dir) sí se guarda completo
+    }
+    if (isTauriRuntime()) {
+      void saveDeviceThumbnails(serialized).catch(() => {})
+    }
+  }
+
+  function getDeviceThumbnail(deviceId: string): string | undefined {
+    const clean = deviceId.replace(/\D/g, '')
+    if (!clean) return undefined
+    return (
+      deviceThumbnails.value[clean] ??
+      recentHosts.value.find((h) => h.device_id === clean)?.thumbnail
+    )
   }
 
   function persistRecentHosts(): void {
@@ -614,7 +694,7 @@ export const useAppStore = defineStore('app', () => {
       device_id: clean,
       custom_name: customName || saved?.custom_name || existing?.custom_name,
       last_connected_at: new Date().toISOString(),
-      thumbnail: existing?.thumbnail,
+      thumbnail: existing?.thumbnail ?? deviceThumbnails.value[clean],
     }
     recentHosts.value = [
       record,
@@ -625,6 +705,13 @@ export const useAppStore = defineStore('app', () => {
 
   function updateRecentThumbnail(deviceId: string, thumbnailDataUrl: string): void {
     const clean = deviceId.replace(/\D/g, '')
+    if (!clean) return
+    deviceThumbnails.value = {
+      ...deviceThumbnails.value,
+      [clean]: thumbnailDataUrl,
+    }
+    persistDeviceThumbnails()
+
     const idx = recentHosts.value.findIndex((h) => h.device_id === clean)
     if (idx === -1) return
     const current = recentHosts.value[idx]
@@ -723,6 +810,8 @@ export const useAppStore = defineStore('app', () => {
     accountUser,
     savedDevices,
     recentHosts,
+    deviceThumbnails,
+    getDeviceThumbnail,
     activeRemoteDeviceId,
     remoteTabs,
     activeTabSessionId,
