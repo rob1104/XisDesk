@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod session_runner;
+pub mod system_agent;
 mod updater;
 
 use std::collections::HashMap;
@@ -1271,6 +1272,44 @@ fn set_start_with_windows(state: State<'_, AppState>, enabled: bool) -> Result<(
     guard.save(&state.settings_path)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct WindowsServiceStatus {
+    installed: bool,
+    running: bool,
+    agent_ready: bool,
+    elevated: bool,
+}
+
+#[tauri::command]
+fn get_windows_service_status() -> WindowsServiceStatus {
+    WindowsServiceStatus {
+        installed: xisdesk_platform_windows::is_service_installed(),
+        running: xisdesk_platform_windows::is_service_running(),
+        agent_ready: crate::system_agent::SystemAgentClient::ping(),
+        elevated: xisdesk_platform_windows::is_process_elevated(),
+    }
+}
+
+#[tauri::command]
+fn install_windows_service() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("no se pudo obtener exe: {e}"))?;
+    if xisdesk_platform_windows::is_process_elevated() {
+        xisdesk_platform_windows::install_service(&exe)
+    } else {
+        xisdesk_platform_windows::launch_service_admin_action(&exe, false)
+    }
+}
+
+#[tauri::command]
+fn uninstall_windows_service() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("no se pudo obtener exe: {e}"))?;
+    if xisdesk_platform_windows::is_process_elevated() {
+        xisdesk_platform_windows::uninstall_service()
+    } else {
+        xisdesk_platform_windows::launch_service_admin_action(&exe, true)
+    }
+}
+
 #[tauri::command]
 fn load_user_preferences(state: State<'_, AppState>) -> Option<String> {
     std::fs::read_to_string(&state.preferences_path).ok()
@@ -1713,6 +1752,9 @@ pub fn run() {
             set_minimize_to_tray,
             set_device_alias,
             set_start_with_windows,
+            get_windows_service_status,
+            install_windows_service,
+            uninstall_windows_service,
             load_user_preferences,
             save_user_preferences,
             load_recent_hosts,

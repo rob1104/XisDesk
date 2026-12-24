@@ -862,6 +862,7 @@ fn spawn_host_loops(
     let sid_tx = session_id.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
+        let mut agent_cap = crate::system_agent::SystemAgentClient::new();
         let mut tile_encoder = TileEncoder::new();
         let mut tile_seq: u32 = 1;
         let mut frame_id: u32 = 0;
@@ -885,7 +886,18 @@ fn spawn_host_loops(
 
             let work = tokio::task::spawn_blocking(move || {
                 let _ = capture.select_monitor(current.selected_monitor);
-                let res = capture.capture_frame().map(|raw| {
+                let frame_attempt = match capture.capture_frame() {
+                    Ok(raw) => Ok(raw),
+                    Err(local_err) => {
+                        // Si el escritorio local está bloqueado por UAC / Winlogon, usar el agente SYSTEM.
+                        if let Some(raw) = agent_cap.capture_frame(current.selected_monitor) {
+                            Ok(raw)
+                        } else {
+                            Err(local_err)
+                        }
+                    }
+                };
+                let res = frame_attempt.map(|raw| {
                     tile_encoder.encode_dirty_tiles(
                         &raw,
                         current.max_width,
@@ -893,14 +905,15 @@ fn spawn_host_loops(
                         want_full,
                     )
                 });
-                (capture, tile_encoder, res)
+                (capture, agent_cap, tile_encoder, res)
             })
             .await;
 
-            let Ok((cap_back, enc_back, frame_res)) = work else {
+            let Ok((cap_back, agent_back, enc_back, frame_res)) = work else {
                 break;
             };
             capture = cap_back;
+            agent_cap = agent_back;
             tile_encoder = enc_back;
 
             match frame_res {
@@ -995,6 +1008,9 @@ fn spawn_host_loops(
     let relay_rx = relay;
     tokio::spawn(async move {
         let mut input = WindowsSendInput::new();
+        let mut agent_input = crate::system_agent::SystemAgentClient::new();
+        let mut use_agent_input = crate::system_agent::SystemAgentClient::ping();
+        let mut last_agent_check = std::time::Instant::now();
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         while !stop_rx.load(Ordering::SeqCst) {
             match relay_rx.recv_opaque(Duration::from_millis(500)).await {
@@ -1039,8 +1055,23 @@ fn spawn_host_loops(
                                     }
                                     _ => {}
                                 }
-                                if let Err(err) = input.inject(&event) {
-                                    tracing::warn!(error = %err, "error al inyectar evento SendInput");
+                                if !use_agent_input
+                                    && last_agent_check.elapsed() >= Duration::from_secs(5)
+                                {
+                                    last_agent_check = std::time::Instant::now();
+                                    use_agent_input =
+                                        crate::system_agent::SystemAgentClient::ping();
+                                }
+                                let injected_by_agent =
+                                    use_agent_input && agent_input.inject_input(&event);
+                                if use_agent_input && !injected_by_agent {
+                                    use_agent_input = false;
+                                    last_agent_check = std::time::Instant::now();
+                                }
+                                if !injected_by_agent {
+                                    if let Err(err) = input.inject(&event) {
+                                        tracing::warn!(error = %err, "error al inyectar evento SendInput");
+                                    }
                                 }
                             }
                         }

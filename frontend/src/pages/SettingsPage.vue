@@ -3,7 +3,14 @@ import { onMounted, ref } from 'vue'
 import { useQuasar } from 'quasar'
 import { useAppStore } from '../stores/appStore'
 import { usePreferencesStore } from '../stores/preferencesStore'
-import { openFolderInExplorer, isTauriRuntime } from '../services/ipc'
+import {
+  getWindowsServiceStatus,
+  installWindowsService,
+  isTauriRuntime,
+  openFolderInExplorer,
+  uninstallWindowsService,
+  type WindowsServiceStatus,
+} from '../services/ipc'
 import type { ThemeMode } from '../branding/brand.config'
 
 const $q = useQuasar()
@@ -17,8 +24,70 @@ const themeOptions: { label: string; value: ThemeMode }[] = [
   { label: 'Sistema', value: 'system' },
 ]
 
+const serviceStatus = ref<WindowsServiceStatus>({
+  installed: false,
+  running: false,
+  agent_ready: false,
+  elevated: false,
+})
+const serviceBusy = ref(false)
+
+async function refreshServiceStatus(): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    serviceStatus.value = await getWindowsServiceStatus()
+  } catch {
+    // ignorar fuera de Windows
+  }
+}
+
+async function handleInstallService(): Promise<void> {
+  if (!isTauriRuntime()) return
+  serviceBusy.value = true
+  try {
+    await installWindowsService()
+    $q.notify({
+      type: 'positive',
+      message: 'Servicio solicitado. Acepta el permiso de Windows si aparece y espera unos segundos.',
+    })
+    setTimeout(() => {
+      void refreshServiceStatus()
+    }, 2500)
+  } catch (err) {
+    $q.notify({
+      type: 'warning',
+      message: err instanceof Error ? err.message : String(err),
+    })
+  } finally {
+    serviceBusy.value = false
+  }
+}
+
+async function handleUninstallService(): Promise<void> {
+  if (!isTauriRuntime()) return
+  serviceBusy.value = true
+  try {
+    await uninstallWindowsService()
+    $q.notify({
+      type: 'info',
+      message: 'Eliminación del servicio solicitada.',
+    })
+    setTimeout(() => {
+      void refreshServiceStatus()
+    }, 2000)
+  } catch (err) {
+    $q.notify({
+      type: 'warning',
+      message: err instanceof Error ? err.message : String(err),
+    })
+  } finally {
+    serviceBusy.value = false
+  }
+}
+
 onMounted(() => {
   void prefStore.loadDefaultPaths()
+  void refreshServiceStatus()
 })
 
 async function openDir(path: string): Promise<void> {
@@ -465,6 +534,71 @@ function handleReset(): void {
               />
               <div class="text-caption text-grey q-ml-lg">
                 Útil para acceso desatendido automático tras reiniciar el equipo.
+              </div>
+            </div>
+
+            <q-separator class="q-my-sm" />
+
+            <div class="row items-center justify-between q-gutter-sm">
+              <div>
+                <div class="text-body2 text-weight-medium row items-center q-gutter-xs">
+                  <span>Servicio elevado de Windows (UAC)</span>
+                  <q-badge
+                    dense
+                    :color="
+                      serviceStatus.agent_ready
+                        ? 'positive'
+                        : serviceStatus.running
+                          ? 'warning'
+                          : 'grey-7'
+                    "
+                    :label="
+                      serviceStatus.agent_ready
+                        ? 'Activo · Listo para UAC'
+                        : serviceStatus.running
+                          ? 'Servicio activo'
+                          : 'No instalado'
+                    "
+                  />
+                </div>
+                <div class="text-caption text-grey">
+                  Permite abrir XisDesk sin pedir permisos y controlar diálogos UAC y ventanas de
+                  administrador durante la sesión remota.
+                </div>
+              </div>
+              <div class="row q-gutter-xs">
+                <q-btn
+                  flat
+                  dense
+                  round
+                  size="sm"
+                  icon="refresh"
+                  :loading="serviceBusy"
+                  @click="refreshServiceStatus"
+                >
+                  <q-tooltip>Comprobar estado</q-tooltip>
+                </q-btn>
+                <q-btn
+                  v-if="serviceStatus.installed"
+                  outline
+                  dense
+                  no-caps
+                  size="sm"
+                  color="negative"
+                  label="Desinstalar servicio"
+                  :loading="serviceBusy"
+                  @click="handleUninstallService"
+                />
+                <q-btn
+                  unelevated
+                  dense
+                  no-caps
+                  size="sm"
+                  color="primary"
+                  :label="serviceStatus.installed ? 'Reparar servicio' : 'Instalar servicio'"
+                  :loading="serviceBusy"
+                  @click="handleInstallService"
+                />
               </div>
             </div>
           </div>

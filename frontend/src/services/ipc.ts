@@ -524,6 +524,25 @@ export async function saveDeviceThumbnails(json: string): Promise<void> {
   return invoke<void>('save_device_thumbnails', { json })
 }
 
+export interface WindowsServiceStatus {
+  installed: boolean
+  running: boolean
+  agent_ready: boolean
+  elevated: boolean
+}
+
+export async function getWindowsServiceStatus(): Promise<WindowsServiceStatus> {
+  return invoke<WindowsServiceStatus>('get_windows_service_status')
+}
+
+export async function installWindowsService(): Promise<void> {
+  return invoke<void>('install_windows_service')
+}
+
+export async function uninstallWindowsService(): Promise<void> {
+  return invoke<void>('uninstall_windows_service')
+}
+
 export async function loadSessionHistory(): Promise<SessionHistoryEntry[]> {
   return invoke<SessionHistoryEntry[]>('load_session_history')
 }

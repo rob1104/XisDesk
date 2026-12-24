@@ -78,3 +78,40 @@ pub fn set_clipboard_files(_paths: &[std::path::PathBuf]) -> Result<(), String> 
 pub fn set_system_hotkey_grab_enabled(_enabled: bool) {}
 
 pub fn start_system_hotkey_hook(_on_key: impl Fn(u16, bool) + Send + Sync + 'static) {}
+
+pub const SERVICE_NAME: &str = "XisDeskService";
+
+pub fn switch_thread_to_input_desktop() -> bool {
+    false
+}
+
+pub fn is_process_elevated() -> bool {
+    false
+}
+
+pub fn is_service_installed() -> bool {
+    false
+}
+
+pub fn is_service_running() -> bool {
+    false
+}
+
+pub fn install_service(_exe_path: &std::path::Path) -> Result<(), String> {
+    Err("El servicio elevado solo está disponible en Windows".to_string())
+}
+
+pub fn uninstall_service() -> Result<(), String> {
+    Err("El servicio elevado solo está disponible en Windows".to_string())
+}
+
+pub fn launch_service_admin_action(
+    _exe_path: &std::path::Path,
+    _uninstall: bool,
+) -> Result<(), String> {
+    Err("El servicio elevado solo está disponible en Windows".to_string())
+}
+
+pub fn run_service_dispatcher() -> Result<(), String> {
+    Err("El servicio elevado solo está disponible en Windows".to_string())
+}
