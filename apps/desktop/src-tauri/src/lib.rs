@@ -811,7 +811,7 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
                 s.pending_tiles
                     .lock()
                     .ok()
-                    .map(|mut g| std::mem::take(&mut *g))
+                    .map(|mut g| g.take_ready())
             })
             .unwrap_or_default()
     };

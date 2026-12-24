@@ -24,8 +24,8 @@ use xisdesk_capture::{
     MonitorInfo, SessionControlCommand, TileChunkReassembler, TileEncoder, TilePacket,
     VideoFrameReassembler, RELAY_MSG_CHAT, RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK,
     RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE,
-    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE,
-    RELAY_MSG_VIDEO_TILE_CHUNK,
+    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_FRAME_DONE,
+    RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE, RELAY_MSG_VIDEO_TILE_CHUNK,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, DiskTransferReceiver, FileTransferMessage};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -116,6 +116,59 @@ struct PendingFile {
     last_emit: std::time::Instant,
 }
 
+/// Doble buffer de tiles en Rust: acumula los tiles de un frame en `staging` y los promueve
+/// atómicamente a `ready` cuando llega `RELAY_MSG_VIDEO_FRAME_DONE` (o tras timeout de respaldo),
+/// evitando mosaicos a medio pintar al minimizar/maximizar ventanas.
+#[derive(Default)]
+pub struct TileFrameBuffer {
+    staging: Vec<TilePacket>,
+    ready: Vec<TilePacket>,
+    staging_started_at: Option<std::time::Instant>,
+}
+
+impl TileFrameBuffer {
+    fn upsert_into(list: &mut Vec<TilePacket>, tile: TilePacket) {
+        if let Some(first) = list.first() {
+            if first.canvas_w != tile.canvas_w || first.canvas_h != tile.canvas_h {
+                list.clear();
+            }
+        }
+        if let Some(existing) = list.iter_mut().find(|t| t.x == tile.x && t.y == tile.y) {
+            *existing = tile;
+        } else {
+            list.push(tile);
+        }
+    }
+
+    pub fn push_tile(&mut self, tile: TilePacket) {
+        if self.staging_started_at.is_none() {
+            self.staging_started_at = Some(std::time::Instant::now());
+        }
+        Self::upsert_into(&mut self.staging, tile);
+    }
+
+    pub fn commit_frame(&mut self) {
+        let batch = std::mem::take(&mut self.staging);
+        self.staging_started_at = None;
+        for tile in batch {
+            Self::upsert_into(&mut self.ready, tile);
+        }
+    }
+
+    pub fn take_ready(&mut self) -> Vec<TilePacket> {
+        if !self.staging.is_empty() {
+            let timed_out = self
+                .staging_started_at
+                .map(|t| t.elapsed() >= Duration::from_millis(320))
+                .unwrap_or(false);
+            if self.staging.len() <= 10 || timed_out {
+                self.commit_frame();
+            }
+        }
+        std::mem::take(&mut self.ready)
+    }
+}
+
 /// Controla el ciclo de vida de la sesión activa en segundo plano.
 pub struct ActiveSession {
     pub session_id: String,
@@ -123,7 +176,7 @@ pub struct ActiveSession {
     pub relay: Arc<RelayClient>,
     pub role: PeerRole,
     pub clipboard_enabled: Arc<AtomicBool>,
-    pub pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
+    pub pending_tiles: Arc<Mutex<TileFrameBuffer>>,
     pub video_stats: Arc<Mutex<VideoStats>>,
     pub file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 }
@@ -658,7 +711,7 @@ pub async fn start_relay_session(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let clipboard_enabled = Arc::new(AtomicBool::new(true));
     let last_clip_hash = Arc::new(Mutex::new(String::new()));
-    let pending_tiles = Arc::new(Mutex::new(Vec::<TilePacket>::new()));
+    let pending_tiles = Arc::new(Mutex::new(TileFrameBuffer::default()));
     let video_stats = Arc::new(Mutex::new(VideoStats::default()));
     let file_acks = Arc::new(Mutex::new(HashMap::<Uuid, u64>::new()));
 
@@ -860,6 +913,16 @@ fn spawn_host_loops(
                             } else if sent_dgrams % 10 == 0 {
                                 tokio::task::yield_now().await;
                             }
+                        }
+                    }
+                    if !tiles.is_empty() {
+                        let mut done_pkt = [0u8; 5];
+                        done_pkt[0] = RELAY_MSG_VIDEO_FRAME_DONE;
+                        done_pkt[1..5].copy_from_slice(&tile_seq.to_be_bytes());
+                        let _ = relay_tx.send_opaque(&done_pkt).await;
+                        if tiles.len() > 10 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            let _ = relay_tx.send_opaque(&done_pkt).await;
                         }
                     }
                 }
@@ -1092,7 +1155,7 @@ fn spawn_controller_loop(
     stop_flag: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
     last_clip_hash: Arc<Mutex<String>>,
-    pending_tiles: Arc<Mutex<Vec<TilePacket>>>,
+    pending_tiles: Arc<Mutex<TileFrameBuffer>>,
     video_stats: Arc<Mutex<VideoStats>>,
     file_acks: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
@@ -1166,23 +1229,13 @@ fn spawn_controller_loop(
                                     st.last_res = format!("{}x{} Tiles", tile.canvas_w, tile.canvas_h);
                                 }
                                 if let Ok(mut q) = pending_tiles.lock() {
-                                    // Si cambió la resolución (ej. cambio de monitor), descartar tiles previos.
-                                    if let Some(first) = q.first() {
-                                        if first.canvas_w != tile.canvas_w
-                                            || first.canvas_h != tile.canvas_h
-                                        {
-                                            q.clear();
-                                        }
-                                    }
-                                    // Deduplicar por (x, y) para que nunca se acumulen tiles obsoletos.
-                                    if let Some(existing) =
-                                        q.iter_mut().find(|t| t.x == tile.x && t.y == tile.y)
-                                    {
-                                        *existing = tile;
-                                    } else {
-                                        q.push(tile);
-                                    }
+                                    q.push_tile(tile);
                                 }
+                            }
+                        }
+                        RELAY_MSG_VIDEO_FRAME_DONE => {
+                            if let Ok(mut q) = pending_tiles.lock() {
+                                q.commit_frame();
                             }
                         }
                         RELAY_MSG_VIDEO_CHUNK => {

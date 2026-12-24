@@ -89,6 +89,18 @@ const waitingTooLong = ref(false)
 const uacActive = ref(false)
 let waitingTimer: ReturnType<typeof setTimeout> | null = null
 let moveTimer: ReturnType<typeof setTimeout> | null = null
+let chatToastTimer: ReturnType<typeof setTimeout> | null = null
+const chatToastMsg = ref<ChatMessage | null>(null)
+function openChatFromAlert(): void {
+  chatToastMsg.value = null
+  if (chatToastTimer) {
+    clearTimeout(chatToastTimer)
+    chatToastTimer = null
+  }
+  if (!chatOpen.value) {
+    toggleChat()
+  }
+}
 async function retryInitialFrame(): Promise<void> {
   waitingTooLong.value = false
   if (waitingTimer) clearTimeout(waitingTimer)
@@ -480,10 +492,6 @@ function startVideoRenderLoop(): void {
   // atómicamente al <canvas> visible para eliminar tanto barridos como mosaicos.
   const backCanvas = document.createElement('canvas')
   let backCtx: CanvasRenderingContext2D | null = null
-  let dirtyPending = false
-  let burstActive = false
-  let burstStartAt = 0
-  let lastTileAt = 0
 
   const presentBackBuffer = () => {
     const canvas = canvasEl.value
@@ -495,8 +503,6 @@ function startVideoRenderLoop(): void {
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.drawImage(backCanvas, 0, 0)
-    dirtyPending = false
-    burstActive = false
     fpsFramesSinceTick += 1
     frameCount.value += 1
     captureCanvasThumbnail(canvas)
@@ -509,13 +515,6 @@ function startVideoRenderLoop(): void {
       liveFps.value = Math.round((fpsFramesSinceTick * 1000) / (now - fpsLastSample))
       fpsFramesSinceTick = 0
       fpsLastSample = now
-    }
-    if (dirtyPending && burstActive) {
-      const settled = now - lastTileAt >= 42
-      const maxWaitHit = now - burstStartAt >= 150
-      if (settled || maxWaitHit) {
-        presentBackBuffer()
-      }
     }
     // Si aún no llegan los monitores (2 pantallas / Todas), reintentar cada 2 s hasta recibirlos.
     if (monitors.value.length === 0 && now - lastMonitorRetry >= 2000) {
@@ -583,7 +582,6 @@ function startVideoRenderLoop(): void {
             if (jobs.length === 0) return
 
             const bitmaps = await Promise.all(jobs.map((j) => j.bmpPromise))
-            const isFirstFrame = !hasH264Frame.value
             const resized = backCanvas.width !== cw || backCanvas.height !== ch
             hasH264Frame.value = true
             remoteWidth.value = cw
@@ -609,18 +607,9 @@ function startVideoRenderLoop(): void {
               }
             }
 
-            const ts = performance.now()
-            lastTileAt = ts
-            const isLargeBatch = jobs.length > 10 || resized || isFirstFrame
-            if (!isLargeBatch && !burstActive) {
-              presentBackBuffer()
-            } else {
-              dirtyPending = true
-              if (!burstActive) {
-                burstActive = true
-                burstStartAt = ts
-              }
-            }
+            // El backend Rust ya sincroniza el fin de cada frame (RELAY_MSG_VIDEO_FRAME_DONE),
+            // así que volcamos todo el backCanvas atómicamente en un solo drawImage sin mosaicos.
+            presentBackBuffer()
             return
           }
         })
@@ -729,15 +718,20 @@ onMounted(async () => {
       void persistChatLine(msg.sender_name, msg.text)
       if (!chatOpen.value) {
         unreadChat.value += 1
+        chatToastMsg.value = msg
+        if (chatToastTimer) clearTimeout(chatToastTimer)
+        chatToastTimer = setTimeout(() => {
+          chatToastMsg.value = null
+        }, 12000)
         playChatChime()
-        void flashTaskbar(false)
+        void flashTaskbar(true)
         $q.notify({
-          type: 'info',
+          type: 'positive',
           position: 'top-right',
-          timeout: 6000,
+          timeout: 8000,
           icon: 'chat',
-          message: `${msg.sender_name}: ${msg.text}`,
-          actions: [{ label: 'Abrir chat', color: 'white', handler: () => toggleChat() }],
+          message: `Nuevo mensaje de ${msg.sender_name}: ${msg.text}`,
+          actions: [{ label: 'Responder', color: 'white', handler: () => openChatFromAlert() }],
         })
       } else {
         scrollChatToBottom()
@@ -834,6 +828,10 @@ onBeforeUnmount(() => {
   if (moveTimer) {
     clearTimeout(moveTimer)
     moveTimer = null
+  }
+  if (chatToastTimer) {
+    clearTimeout(chatToastTimer)
+    chatToastTimer = null
   }
   void stopRecordingAndSave()
   releaseAllRemoteKeys()
@@ -1732,6 +1730,39 @@ function isMyMessage(msg: ChatMessage): boolean {
         </div>
       </div>
 
+      <!-- Notificación flotante muy visible cuando llega un mensaje de chat con el panel cerrado -->
+      <div
+        v-if="chatToastMsg && !chatOpen && !disconnectedTitle"
+        class="chat-alert-card row items-center no-wrap q-gutter-sm q-pa-sm shadow-8"
+      >
+        <q-avatar size="34px" color="primary" text-color="white" icon="chat" />
+        <div class="col" style="min-width: 0">
+          <div class="text-caption text-weight-bold text-positive ellipsis">
+            Mensaje de {{ chatToastMsg.sender_name }}
+          </div>
+          <div class="text-body2 text-white ellipsis-2-lines">{{ chatToastMsg.text }}</div>
+        </div>
+        <q-btn
+          unelevated
+          dense
+          no-caps
+          size="sm"
+          color="primary"
+          label="Responder"
+          class="q-px-sm"
+          @click="openChatFromAlert"
+        />
+        <q-btn
+          flat
+          dense
+          round
+          size="xs"
+          icon="close"
+          color="grey-4"
+          @click="chatToastMsg = null"
+        />
+      </div>
+
       <!-- Tarjeta profesional de aviso de desconexión / error con reconexión rápida -->
       <div v-if="disconnectedTitle" class="disconnect-overlay flex flex-center q-pa-md">
         <q-card flat class="disconnect-card q-pa-lg text-center">
@@ -1923,6 +1954,17 @@ function isMyMessage(msg: ChatMessage): boolean {
   background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(245, 158, 11, 0.55);
   pointer-events: none;
+}
+.chat-alert-card {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  z-index: 40;
+  width: 340px;
+  max-width: calc(100% - 36px);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 2px solid #22c55e;
 }
 .remote-shell {
   position: relative;

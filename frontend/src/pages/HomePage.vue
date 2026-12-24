@@ -215,28 +215,17 @@ onMounted(async () => {
   unlisteners.push(
     await listenRemoteChat((msg) => {
       hostChatMessages.value.push(msg)
-      if (!hostChatOpen.value) {
-        hostChatUnread.value += 1
-        playChatChime()
-        void flashTaskbar(false)
-        $q.notify({
-          type: 'info',
-          position: 'top-right',
-          timeout: 6000,
-          icon: 'chat',
-          message: `${msg.sender_name}: ${msg.text}`,
-          actions: [
-            {
-              label: 'Abrir chat',
-              color: 'white',
-              handler: () => {
-                hostChatOpen.value = true
-                hostChatUnread.value = 0
-              },
-            },
-          ],
-        })
-      }
+      playChatChime()
+      void flashTaskbar(true)
+      hostChatOpen.value = true
+      hostChatUnread.value = 0
+      $q.notify({
+        type: 'positive',
+        position: 'top-right',
+        timeout: 8000,
+        icon: 'chat',
+        message: `Nuevo mensaje de ${msg.sender_name}: ${msg.text}`,
+      })
     }),
   )
 })

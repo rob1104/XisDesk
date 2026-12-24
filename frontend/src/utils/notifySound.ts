@@ -4,20 +4,26 @@
  */
 export function playChatChime(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
     if (!AudioCtx) return
     const ctx = new AudioCtx()
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = 'sine'
-    osc.frequency.setValueAtTime(880, ctx.currentTime)
-    osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.08)
-    gain.gain.setValueAtTime(0.08, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25)
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start()
-    osc.stop(ctx.currentTime + 0.26)
+    const now = ctx.currentTime
+    const notes = [880, 1174.66]
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + i * 0.11)
+      gain.gain.setValueAtTime(0.001, now + i * 0.11)
+      gain.gain.linearRampToValueAtTime(0.22, now + i * 0.11 + 0.015)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.22)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now + i * 0.11)
+      osc.stop(now + i * 0.11 + 0.24)
+    })
   } catch {
     // Algunos contextos bloquean AudioContext sin interacción previa.
   }

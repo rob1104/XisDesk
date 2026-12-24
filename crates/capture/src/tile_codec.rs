@@ -21,6 +21,8 @@ pub const RELAY_MSG_VIDEO_TILE: u8 = 0x1A;
 /// Tag UDP para un fragmento MTU-safe de un `RELAY_MSG_VIDEO_TILE` cuando supera 1180 bytes:
 /// `[tag:1][tile_seq:4][chunk_idx:1][total_chunks:1][slice...]` = 7 bytes de cabecera.
 pub const RELAY_MSG_VIDEO_TILE_CHUNK: u8 = 0x1D;
+/// Tag UDP ligero (5 bytes) que marca el fin de los tiles de un frame para pintado atómico sin mosaicos.
+pub const RELAY_MSG_VIDEO_FRAME_DONE: u8 = 0x1E;
 pub const TILE_CHUNK_HEADER_LEN: usize = 7;
 /// Tamaño máximo por datagrama UDP en WAN (1180 + 7 + 17 relay + 28 IP/UDP = 1232 B < MTU 1280/1500).
 pub const TILE_UDP_MAX_PAYLOAD: usize = 1180;
@@ -218,17 +220,17 @@ impl TileEncoder {
             return Ok(Vec::new());
         }
 
-        // Priorizar del centro hacia afuera (sin patrón de tablero) para evitar tanto
-        // el barrido vertical como el efecto de mosaicos sueltos.
-        if dirty_indices.len() > 6 {
-            let cx = cols as isize / 2;
-            let cy = rows as isize / 2;
-            dirty_indices.sort_by_key(|&(tx, ty, ..)| {
-                let dx = tx as isize - cx;
-                let dy = ty as isize - cy;
-                dx * dx + dy * dy
-            });
-        }
+        // Compresión dinámica de transición (estilo AnyDesk): si cambia >=45% de la pantalla
+        // (ej. minimizar/maximizar ventana), reducir temporalmente la calidad para que todo el
+        // frame llegue en un solo golpe y luego la reparación progresiva devuelva la nitidez total.
+        let is_big_transition =
+            !send_all && total_tiles > 0 && dirty_indices.len() * 100 / total_tiles >= 45;
+        let encode_q = if is_big_transition {
+            self.full_repair_remaining = self.full_repair_remaining.max(total_tiles);
+            q.saturating_sub(14).max(45)
+        } else {
+            q
+        };
 
         let mut packets = Vec::with_capacity(dirty_indices.len());
         for (_, _, x0, y0, tw, th) in dirty_indices {
@@ -249,7 +251,7 @@ impl TileEncoder {
             );
 
             self.jpeg_scratch.clear();
-            encode_rgb_tile_jpeg(&self.rgb_scratch, tw, th, q, &mut self.jpeg_scratch)?;
+            encode_rgb_tile_jpeg(&self.rgb_scratch, tw, th, encode_q, &mut self.jpeg_scratch)?;
             if self.jpeg_scratch.len() > MAX_TILE_JPEG_BYTES {
                 self.jpeg_scratch.clear();
                 encode_rgb_tile_jpeg(&self.rgb_scratch, tw, th, 68, &mut self.jpeg_scratch)?;

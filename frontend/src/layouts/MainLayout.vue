@@ -5,8 +5,13 @@ import { useRoute, useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
-import { disconnectSession, isTauriRuntime, listenSessionStatus } from '../services/ipc'
-import { flashTaskbar } from '../utils/notifySound'
+import {
+  disconnectSession,
+  isTauriRuntime,
+  listenRemoteChat,
+  listenSessionStatus,
+} from '../services/ipc'
+import { flashTaskbar, playChatChime } from '../utils/notifySound'
 import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
@@ -19,6 +24,7 @@ const hostDisconnectDialogOpen = ref(false)
 const hostDisconnectMessage = ref('')
 const hostDisconnectTime = ref('')
 let unlistenSessionStatus: UnlistenFn | null = null
+let unlistenRemoteChatGlobal: UnlistenFn | null = null
 
 async function switchToTab(sessionId: string): Promise<void> {
   await store.focusRemoteTab(sessionId)
@@ -95,12 +101,46 @@ onMounted(async () => {
       }
     }
   })
+
+  unlistenRemoteChatGlobal = await listenRemoteChat((msg) => {
+    void flashTaskbar(true)
+    try {
+      const win = getCurrentWindow()
+      void win.show()
+      void win.unminimize()
+    } catch {
+      // ignorar si no es posible mostrar ventana
+    }
+    if (route.path !== '/' && route.path !== '/remote') {
+      playChatChime()
+      $q.notify({
+        type: 'positive',
+        position: 'top-right',
+        timeout: 9000,
+        icon: 'chat',
+        message: `Mensaje de ${msg.sender_name}: ${msg.text}`,
+        actions: [
+          {
+            label: 'Ver chat',
+            color: 'white',
+            handler: () => {
+              void router.push(store.remoteTabs.length > 0 ? '/remote' : '/')
+            },
+          },
+        ],
+      })
+    }
+  })
 })
 
 onBeforeUnmount(() => {
   if (unlistenSessionStatus) {
     unlistenSessionStatus()
     unlistenSessionStatus = null
+  }
+  if (unlistenRemoteChatGlobal) {
+    unlistenRemoteChatGlobal()
+    unlistenRemoteChatGlobal = null
   }
 })
 
