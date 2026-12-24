@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useQuasar } from 'quasar'
 import { useRouter } from 'vue-router'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -32,6 +32,7 @@ import {
   sendFileOverSession,
   sendInputEvent,
   setClipboardSyncEnabled,
+  setRemoteHotkeyGrab,
   setStreamQuality,
   type ChatMessage,
   type MonitorInfo,
@@ -761,9 +762,26 @@ onMounted(async () => {
     }, 400)
     window.setTimeout(() => window.clearInterval(waitRec), 15000)
   }
+  // Activar captura nativa de combinaciones del sistema (Win+R, Win+E, Alt+Tab, etc.)
+  // mientras esta sesión remota está abierta y no se está escribiendo en el chat/diálogos.
+  watch(
+    () =>
+      store.runtimeAvailable &&
+      prefStore.prefs.transferHotkeys &&
+      !chatOpen.value &&
+      !shortcutsDialogOpen.value &&
+      !disconnectedTitle.value,
+    (active) => {
+      void setRemoteHotkeyGrab(active).catch(() => {})
+    },
+    { immediate: true },
+  )
 })
 
 onBeforeUnmount(() => {
+  if (store.runtimeAvailable) {
+    void setRemoteHotkeyGrab(false).catch(() => {})
+  }
   if (waitingTimer) {
     clearTimeout(waitingTimer)
     waitingTimer = null

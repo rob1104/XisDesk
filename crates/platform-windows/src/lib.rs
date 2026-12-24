@@ -13,8 +13,8 @@
 mod non_windows;
 #[cfg(not(windows))]
 pub use non_windows::{
-    get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files, WindowsDxgiCapture,
-    WindowsSendInput,
+    get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files,
+    set_system_hotkey_grab_enabled, start_system_hotkey_hook, WindowsDxgiCapture, WindowsSendInput,
 };
 
 #[cfg(windows)]
@@ -24,11 +24,15 @@ mod win_clipboard;
 #[cfg(windows)]
 mod win_input;
 #[cfg(windows)]
+mod win_keyhook;
+#[cfg(windows)]
 pub use win_capture::WindowsDxgiCapture;
 #[cfg(windows)]
 pub use win_clipboard::{get_clipboard_files, get_clipboard_sequence_number, set_clipboard_files};
 #[cfg(windows)]
 pub use win_input::WindowsSendInput;
+#[cfg(windows)]
+pub use win_keyhook::{set_system_hotkey_grab_enabled, start_system_hotkey_hook};
 
 #[cfg(all(test, not(windows)))]
 mod tests {

@@ -248,6 +248,10 @@ export async function sendInputEvent(event: InputEvent): Promise<void> {
   return invoke<void>('send_input_event', { event })
 }
 
+export async function setRemoteHotkeyGrab(enabled: boolean): Promise<void> {
+  return invoke<void>('set_remote_hotkey_grab', { enabled })
+}
+
 export async function setFocusedSession(sessionId: string): Promise<void> {
   return invoke<void>('set_focused_session', { sessionId })
 }

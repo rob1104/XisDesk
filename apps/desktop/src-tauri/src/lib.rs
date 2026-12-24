@@ -734,6 +734,11 @@ async fn send_input_event(state: State<'_, AppState>, event: InputEvent) -> Resu
 }
 
 #[tauri::command]
+fn set_remote_hotkey_grab(enabled: bool) {
+    xisdesk_platform_windows::set_system_hotkey_grab_enabled(enabled);
+}
+
+#[tauri::command]
 async fn select_remote_monitor(state: State<'_, AppState>, monitor_id: u32) -> Result<(), String> {
     let (relay, _) = get_focused_session_relay(&state).await?;
     send_control_via_relay(&relay, &SessionControlCommand::SelectMonitor { monitor_id }).await
@@ -1607,6 +1612,32 @@ pub fn run() {
                 focused_session_id: Mutex::new(None),
                 minimize_to_tray,
             });
+            let hook_app = app.handle().clone();
+            xisdesk_platform_windows::start_system_hotkey_hook(move |scan_code, pressed| {
+                let app_clone = hook_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_clone.state::<AppState>();
+                    let focused = state
+                        .focused_session_id
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let relay_opt = {
+                        let guard = state.sessions.lock().await;
+                        focused
+                            .and_then(|fid| guard.get(&fid).map(|s| s.relay.clone()))
+                            .or_else(|| guard.values().next().map(|s| s.relay.clone()))
+                    };
+                    if let Some(relay) = relay_opt {
+                        let _ = send_input_via_relay(
+                            &relay,
+                            &InputEvent::Key { scan_code, pressed },
+                        )
+                        .await;
+                    }
+                });
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1638,6 +1669,7 @@ pub fn run() {
             accept_incoming_session,
             reject_incoming_session,
             send_input_event,
+            set_remote_hotkey_grab,
             select_remote_monitor,
             request_remote_monitors,
             request_remote_keyframe,

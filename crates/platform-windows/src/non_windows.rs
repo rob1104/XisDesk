@@ -74,3 +74,7 @@ pub fn get_clipboard_files() -> Vec<std::path::PathBuf> {
 pub fn set_clipboard_files(_paths: &[std::path::PathBuf]) -> Result<(), String> {
     Ok(())
 }
+
+pub fn set_system_hotkey_grab_enabled(_enabled: bool) {}
+
+pub fn start_system_hotkey_hook(_on_key: impl Fn(u16, bool) + Send + Sync + 'static) {}

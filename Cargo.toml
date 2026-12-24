@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.10.15"
+version = "0.10.16"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0 OR MIT"
