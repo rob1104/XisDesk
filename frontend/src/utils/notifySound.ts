@@ -22,3 +22,20 @@ export function playChatChime(): void {
     // Algunos contextos bloquean AudioContext sin interacción previa.
   }
 }
+
+/**
+ * Hace parpadear el ícono de XisDesk en la barra de tareas de Windows cuando
+ * ocurre un evento importante (chat, desconexión, solicitud entrante, error).
+ * Windows detiene automáticamente el parpadeo cuando el usuario enfoca la ventana.
+ */
+export async function flashTaskbar(critical = false): Promise<void> {
+  try {
+    const { getCurrentWindow, UserAttentionType } = await import('@tauri-apps/api/window')
+    const win = getCurrentWindow()
+    await win.requestUserAttention(
+      critical ? UserAttentionType.Critical : UserAttentionType.Informational,
+    )
+  } catch {
+    // Ignorar fuera del entorno nativo de Tauri.
+  }
+}

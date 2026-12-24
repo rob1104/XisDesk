@@ -218,18 +218,15 @@ impl TileEncoder {
             return Ok(Vec::new());
         }
 
-        // Disimular el barrido vertical: cuando cambian muchos bloques o se envía un
-        // frame completo, intercalarlos en patrón tablero de ajedrez del centro hacia afuera
-        // para que la pantalla se refresque de forma uniforme y natural.
+        // Priorizar del centro hacia afuera (sin patrón de tablero) para evitar tanto
+        // el barrido vertical como el efecto de mosaicos sueltos.
         if dirty_indices.len() > 6 {
             let cx = cols as isize / 2;
             let cy = rows as isize / 2;
             dirty_indices.sort_by_key(|&(tx, ty, ..)| {
-                let parity = (tx + ty) & 1;
                 let dx = tx as isize - cx;
                 let dy = ty as isize - cy;
-                let dist_sq = dx * dx + dy * dy;
-                (parity, dist_sq)
+                dx * dx + dy * dy
             });
         }
 

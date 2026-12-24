@@ -20,7 +20,7 @@ import {
   type IncomingSessionEvent,
   type SavedDeviceRecord,
 } from '../services/ipc'
-import { playChatChime } from '../utils/notifySound'
+import { flashTaskbar, playChatChime } from '../utils/notifySound'
 
 const $q = useQuasar()
 const route = useRoute()
@@ -136,6 +136,7 @@ onMounted(async () => {
   unlisteners.push(
     await listenIncomingSession((ev) => {
       incoming.value = ev
+      void flashTaskbar(true)
       $q.notify({
         type: 'info',
         message: `Solicitud de conexión entrante de ${ev.controller_device_id}`,
@@ -217,6 +218,7 @@ onMounted(async () => {
       if (!hostChatOpen.value) {
         hostChatUnread.value += 1
         playChatChime()
+        void flashTaskbar(false)
         $q.notify({
           type: 'info',
           position: 'top-right',

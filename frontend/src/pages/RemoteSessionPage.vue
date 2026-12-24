@@ -40,7 +40,7 @@ import {
   type SpecialCombo,
   type VideoStats,
 } from '../services/ipc'
-import { playChatChime } from '../utils/notifySound'
+import { flashTaskbar, playChatChime } from '../utils/notifySound'
 
 const ALL_MONITORS_ID = 999
 
@@ -475,6 +475,33 @@ function startVideoRenderLoop(): void {
   fpsLastSample = performance.now()
   fpsFramesSinceTick = 0
   lastMonitorRetry = 0
+
+  // Doble buffer offscreen: los tiles se dibujan primero en `backCanvas` y se vuelcan
+  // atómicamente al <canvas> visible para eliminar tanto barridos como mosaicos.
+  const backCanvas = document.createElement('canvas')
+  let backCtx: CanvasRenderingContext2D | null = null
+  let dirtyPending = false
+  let burstActive = false
+  let burstStartAt = 0
+  let lastTileAt = 0
+
+  const presentBackBuffer = () => {
+    const canvas = canvasEl.value
+    if (!canvas || backCanvas.width === 0 || backCanvas.height === 0) return
+    if (canvas.width !== backCanvas.width || canvas.height !== backCanvas.height) {
+      canvas.width = backCanvas.width
+      canvas.height = backCanvas.height
+    }
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(backCanvas, 0, 0)
+    dirtyPending = false
+    burstActive = false
+    fpsFramesSinceTick += 1
+    frameCount.value += 1
+    captureCanvasThumbnail(canvas)
+  }
+
   const tick = () => {
     if (!renderLoopActive) return
     const now = performance.now()
@@ -482,6 +509,13 @@ function startVideoRenderLoop(): void {
       liveFps.value = Math.round((fpsFramesSinceTick * 1000) / (now - fpsLastSample))
       fpsFramesSinceTick = 0
       fpsLastSample = now
+    }
+    if (dirtyPending && burstActive) {
+      const settled = now - lastTileAt >= 42
+      const maxWaitHit = now - burstStartAt >= 150
+      if (settled || maxWaitHit) {
+        presentBackBuffer()
+      }
     }
     // Si aún no llegan los monitores (2 pantallas / Todas), reintentar cada 2 s hasta recibirlos.
     if (monitors.value.length === 0 && now - lastMonitorRetry >= 2000) {
@@ -549,23 +583,20 @@ function startVideoRenderLoop(): void {
             if (jobs.length === 0) return
 
             const bitmaps = await Promise.all(jobs.map((j) => j.bmpPromise))
+            const isFirstFrame = !hasH264Frame.value
+            const resized = backCanvas.width !== cw || backCanvas.height !== ch
             hasH264Frame.value = true
             remoteWidth.value = cw
             remoteHeight.value = ch
-            frameCount.value += 1
-            fpsFramesSinceTick += 1
 
-            const canvas = canvasEl.value
-            if (!canvas) {
-              for (const b of bitmaps) b.close()
-              return
+            if (resized) {
+              backCanvas.width = cw
+              backCanvas.height = ch
+              backCtx = backCanvas.getContext('2d')
+            } else if (!backCtx) {
+              backCtx = backCanvas.getContext('2d')
             }
-            if (canvas.width !== cw || canvas.height !== ch) {
-              canvas.width = cw
-              canvas.height = ch
-            }
-            const ctx = canvas.getContext('2d')
-            if (!ctx) {
+            if (!backCtx) {
               for (const b of bitmaps) b.close()
               return
             }
@@ -573,11 +604,23 @@ function startVideoRenderLoop(): void {
               const job = jobs[i]
               const bmp = bitmaps[i]
               if (job && bmp) {
-                ctx.drawImage(bmp, job.x, job.y, job.w, job.h)
+                backCtx.drawImage(bmp, job.x, job.y, job.w, job.h)
                 bmp.close()
               }
             }
-            captureCanvasThumbnail(canvas)
+
+            const ts = performance.now()
+            lastTileAt = ts
+            const isLargeBatch = jobs.length > 10 || resized || isFirstFrame
+            if (!isLargeBatch && !burstActive) {
+              presentBackBuffer()
+            } else {
+              dirtyPending = true
+              if (!burstActive) {
+                burstActive = true
+                burstStartAt = ts
+              }
+            }
             return
           }
         })
@@ -687,6 +730,7 @@ onMounted(async () => {
       if (!chatOpen.value) {
         unreadChat.value += 1
         playChatChime()
+        void flashTaskbar(false)
         $q.notify({
           type: 'info',
           position: 'top-right',

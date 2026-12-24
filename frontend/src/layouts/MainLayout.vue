@@ -6,6 +6,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAppStore } from '../stores/appStore'
 import { disconnectSession, isTauriRuntime, listenSessionStatus } from '../services/ipc'
+import { flashTaskbar } from '../utils/notifySound'
 import xisLogo from '../assets/xislogo.png'
 
 const $q = useQuasar()
@@ -54,6 +55,7 @@ onMounted(async () => {
         ev.detail || 'El cliente remoto se desconectó y finalizó la sesión.'
       hostDisconnectTime.value = new Date().toLocaleTimeString()
       hostDisconnectDialogOpen.value = true
+      void flashTaskbar(true)
       try {
         const win = getCurrentWindow()
         void win.unminimize()
@@ -77,6 +79,7 @@ onMounted(async () => {
           ev.session_id,
           ev.state === 'remote_disconnected' ? 'Anfitrión desconectado' : 'Error de conexión',
         )
+        void flashTaskbar(true)
       }
       const wasActive = store.activeTabSessionId === ev.session_id
       const next = store.closeRemoteTab(ev.session_id)
