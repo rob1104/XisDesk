@@ -1,6 +1,6 @@
 [package]
 name = "xisdesk-desktop"
-version = "0.10.20"
+version = "0.10.21"
 description = "XisDesk — Cliente de escritorio para acceso y asistencia remota"
 edition = "2021"
 rust-version = "1.80"

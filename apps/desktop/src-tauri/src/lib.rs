@@ -175,12 +175,14 @@ pub struct AppState {
 
 async fn get_focused_session_relay(
     state: &State<'_, AppState>,
-) -> Result<(Arc<xisdesk_network::RelayClient>, Arc<Mutex<HashMap<Uuid, u64>>>), String> {
-    let focused = state
-        .focused_session_id
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+) -> Result<
+    (
+        Arc<xisdesk_network::RelayClient>,
+        Arc<Mutex<HashMap<Uuid, u64>>>,
+    ),
+    String,
+> {
+    let focused = state.focused_session_id.lock().ok().and_then(|g| g.clone());
     let guard = state.sessions.lock().await;
     if let Some(fid) = focused {
         if let Some(s) = guard.get(&fid) {
@@ -794,12 +796,10 @@ async fn request_remote_keyframe(state: State<'_, AppState>) -> Result<(), Strin
 /// Devuelve el lote pendiente de tiles JPEG (`magic = 'T'`) en binario crudo sin Base64 ni JSON.
 /// Si no hay cambios pendientes, devuelve un buffer vacío (0 bytes) sin bloquear el hilo de UI.
 #[tauri::command]
-async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ipc::Response, String> {
-    let focused = state
-        .focused_session_id
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+async fn pull_latest_video_frame(
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let focused = state.focused_session_id.lock().ok().and_then(|g| g.clone());
     let tiles = {
         let guard = state.sessions.lock().await;
         let session = focused
@@ -807,12 +807,7 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
             .and_then(|id| guard.get(id))
             .or_else(|| guard.values().next());
         session
-            .and_then(|s| {
-                s.pending_tiles
-                    .lock()
-                    .ok()
-                    .map(|mut g| g.take_ready())
-            })
+            .and_then(|s| s.pending_tiles.lock().ok().map(|mut g| g.take_ready()))
             .unwrap_or_default()
     };
     if tiles.is_empty() {
@@ -825,11 +820,7 @@ async fn pull_latest_video_frame(state: State<'_, AppState>) -> Result<tauri::ip
 
 #[tauri::command]
 async fn get_video_stats(state: State<'_, AppState>) -> Result<session_runner::VideoStats, String> {
-    let focused = state
-        .focused_session_id
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let focused = state.focused_session_id.lock().ok().and_then(|g| g.clone());
     let guard = state.sessions.lock().await;
     let session = focused
         .as_deref()
@@ -845,11 +836,7 @@ async fn set_clipboard_sync_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let focused = state
-        .focused_session_id
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let focused = state.focused_session_id.lock().ok().and_then(|g| g.clone());
     let guard = state.sessions.lock().await;
     if let Some(session) = focused
         .as_deref()
@@ -864,17 +851,16 @@ async fn set_clipboard_sync_enabled(
 }
 
 #[tauri::command]
-async fn set_focused_session(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), String> {
+async fn set_focused_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     if let Ok(mut f) = state.focused_session_id.lock() {
         *f = Some(session_id.clone());
     }
     let guard = state.sessions.lock().await;
     if let Some(session) = guard.get(&session_id) {
-        let _ = send_control_via_relay(&session.relay, &SessionControlCommand::RequestMonitors).await;
-        let _ = send_control_via_relay(&session.relay, &SessionControlCommand::RequestKeyframe).await;
+        let _ =
+            send_control_via_relay(&session.relay, &SessionControlCommand::RequestMonitors).await;
+        let _ =
+            send_control_via_relay(&session.relay, &SessionControlCommand::RequestKeyframe).await;
     }
     Ok(())
 }
@@ -920,7 +906,11 @@ struct DefaultPaths {
     chat_dir: String,
 }
 
-fn resolve_xisdesk_media_dir(app: &AppHandle, kind: &str, custom_dir: Option<&str>) -> Result<PathBuf, String> {
+fn resolve_xisdesk_media_dir(
+    app: &AppHandle,
+    kind: &str,
+    custom_dir: Option<&str>,
+) -> Result<PathBuf, String> {
     if let Some(custom) = custom_dir {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -973,8 +963,8 @@ fn save_recording_file(
     file_name: String,
     data_base64: String,
 ) -> Result<String, String> {
-    let safe = xisdesk_file_transfer::sanitize_relative_path(&file_name)
-        .map_err(|e| e.to_string())?;
+    let safe =
+        xisdesk_file_transfer::sanitize_relative_path(&file_name).map_err(|e| e.to_string())?;
     let dir = resolve_xisdesk_media_dir(&app, "videos", custom_dir.as_deref())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(safe);
@@ -992,8 +982,8 @@ fn save_screenshot_file(
     file_name: String,
     data_base64: String,
 ) -> Result<String, String> {
-    let safe = xisdesk_file_transfer::sanitize_relative_path(&file_name)
-        .map_err(|e| e.to_string())?;
+    let safe =
+        xisdesk_file_transfer::sanitize_relative_path(&file_name).map_err(|e| e.to_string())?;
     let dir = resolve_xisdesk_media_dir(&app, "pictures", custom_dir.as_deref())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(safe);
@@ -1014,7 +1004,13 @@ fn append_chat_history(
     use std::io::Write;
     let clean_label: String = session_label
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let dir = resolve_xisdesk_media_dir(&app, "chat", custom_dir.as_deref())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1052,13 +1048,8 @@ async fn disconnect_session(
     state: State<'_, AppState>,
     session_id: Option<String>,
 ) -> Result<(), String> {
-    let target_id = session_id.or_else(|| {
-        state
-            .focused_session_id
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-    });
+    let target_id =
+        session_id.or_else(|| state.focused_session_id.lock().ok().and_then(|g| g.clone()));
     let session_opt = {
         let mut guard = state.sessions.lock().await;
         if let Some(ref tid) = target_id {
@@ -1069,7 +1060,10 @@ async fn disconnect_session(
             None
         }
     };
-    let closed_id = session_opt.as_ref().map(|s| s.session_id.clone()).or(target_id);
+    let closed_id = session_opt
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .or(target_id);
     if let Some(session) = session_opt {
         send_bye_via_relay(&session.relay).await;
         session.stop();
@@ -1156,22 +1150,29 @@ fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "XisDesk";
 
+    // Limpiar la entrada clásica HKCU\Run porque Windows bloquea apps con requireAdministrator allí.
+    let _ = std::process::Command::new("reg")
+        .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("no se pudo obtener exe: {e}"))?;
-        let value = format!("\"{}\" --minimized", exe.display());
-        let status = std::process::Command::new("reg")
+        let task_cmd = format!("\"{}\" --minimized", exe.display());
+        let status = std::process::Command::new("schtasks")
             .args([
-                "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &value, "/f",
+                "/Create", "/TN", VALUE_NAME, "/TR", &task_cmd, "/SC", "ONLOGON", "/RL", "HIGHEST",
+                "/F",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
-            .map_err(|e| format!("no se pudo ejecutar reg.exe: {e}"))?;
+            .map_err(|e| format!("no se pudo ejecutar schtasks.exe: {e}"))?;
         if !status.success() {
-            return Err("Windows rechazó registrar el inicio automático".to_string());
+            return Err("Windows rechazó registrar el inicio automático elevado".to_string());
         }
     } else {
-        let _ = std::process::Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", VALUE_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
@@ -1291,7 +1292,9 @@ fn append_session_history(
     entry: SessionHistoryEntry,
 ) -> Result<(), String> {
     let mut items = load_session_history(state.clone());
-    items.retain(|existing| existing.session_id != entry.session_id || existing.direction != entry.direction);
+    items.retain(|existing| {
+        existing.session_id != entry.session_id || existing.direction != entry.direction
+    });
     items.insert(0, entry);
     items.truncate(200);
     let json = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
@@ -1435,10 +1438,7 @@ async fn install_update(
 }
 
 fn extract_host_from_url(url: &str) -> Option<String> {
-    let rest = url
-        .split_once("://")
-        .map(|(_, after)| after)
-        .unwrap_or(url);
+    let rest = url.split_once("://").map(|(_, after)| after).unwrap_or(url);
     let authority = rest.split('/').next()?.trim();
     if authority.is_empty() {
         return None;
@@ -1547,12 +1547,17 @@ pub fn run() {
             );
 
             // Configurar ícono en la bandeja del sistema (funciona tanto instalado como portable).
-            let show_item = MenuItem::with_id(app, "tray_show", "Abrir XisDesk", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "tray_quit", "Salir de XisDesk", true, None::<&str>)?;
+            let show_item =
+                MenuItem::with_id(app, "tray_show", "Abrir XisDesk", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "Salir de XisDesk", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
-                .tooltip(format!("{} — ID {}", brand.product_name, identity.device_id))
+                .tooltip(format!(
+                    "{} — ID {}",
+                    brand.product_name, identity.device_id
+                ))
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
@@ -1617,11 +1622,7 @@ pub fn run() {
                 let app_clone = hook_app.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_clone.state::<AppState>();
-                    let focused = state
-                        .focused_session_id
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone());
+                    let focused = state.focused_session_id.lock().ok().and_then(|g| g.clone());
                     let relay_opt = {
                         let guard = state.sessions.lock().await;
                         focused
@@ -1629,11 +1630,9 @@ pub fn run() {
                             .or_else(|| guard.values().next().map(|s| s.relay.clone()))
                     };
                     if let Some(relay) = relay_opt {
-                        let _ = send_input_via_relay(
-                            &relay,
-                            &InputEvent::Key { scan_code, pressed },
-                        )
-                        .await;
+                        let _ =
+                            send_input_via_relay(&relay, &InputEvent::Key { scan_code, pressed })
+                                .await;
                     }
                 });
             });
