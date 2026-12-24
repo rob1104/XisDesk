@@ -1,3 +1,5 @@
+let sharedAudioCtx: AudioContext | null = null
+
 /**
  * Reproduce un sonido breve y discreto usando Web Audio API (sin archivos externos)
  * cuando llega un mensaje de chat nuevo.
@@ -8,7 +10,13 @@ export function playChatChime(): void {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
     if (!AudioCtx) return
-    const ctx = new AudioCtx()
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx()
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume().catch(() => {})
+    }
+    const ctx = sharedAudioCtx
     const now = ctx.currentTime
     const notes = [880, 1174.66]
     notes.forEach((freq, i) => {
@@ -17,7 +25,7 @@ export function playChatChime(): void {
       osc.type = 'sine'
       osc.frequency.setValueAtTime(freq, now + i * 0.11)
       gain.gain.setValueAtTime(0.001, now + i * 0.11)
-      gain.gain.linearRampToValueAtTime(0.22, now + i * 0.11 + 0.015)
+      gain.gain.linearRampToValueAtTime(0.24, now + i * 0.11 + 0.015)
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.22)
       osc.connect(gain)
       gain.connect(ctx.destination)

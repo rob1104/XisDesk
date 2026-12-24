@@ -214,6 +214,7 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listenRemoteChat((msg) => {
+      hostSessionActive.value = true
       hostChatMessages.value.push(msg)
       playChatChime()
       void flashTaskbar(true)
@@ -222,7 +223,7 @@ onMounted(async () => {
       $q.notify({
         type: 'positive',
         position: 'top-right',
-        timeout: 8000,
+        timeout: 10000,
         icon: 'chat',
         message: `Nuevo mensaje de ${msg.sender_name}: ${msg.text}`,
       })

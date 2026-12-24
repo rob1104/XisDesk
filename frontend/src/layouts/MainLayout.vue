@@ -102,21 +102,33 @@ onMounted(async () => {
     }
   })
 
-  unlistenRemoteChatGlobal = await listenRemoteChat((msg) => {
+  unlistenRemoteChatGlobal = await listenRemoteChat(async (msg) => {
     void flashTaskbar(true)
+    let needsRestore = false
     try {
       const win = getCurrentWindow()
-      void win.show()
-      void win.unminimize()
+      const [visible, minimized, focused] = await Promise.all([
+        win.isVisible(),
+        win.isMinimized(),
+        win.isFocused(),
+      ])
+      if (!visible || minimized) {
+        needsRestore = true
+        await win.show()
+        await win.unminimize()
+      }
+      if (!focused) {
+        needsRestore = true
+      }
     } catch {
-      // ignorar si no es posible mostrar ventana
+      // ignorar si no es posible consultar o mostrar ventana
     }
-    if (route.path !== '/' && route.path !== '/remote') {
+    if (needsRestore || (route.path !== '/' && route.path !== '/remote')) {
       playChatChime()
       $q.notify({
         type: 'positive',
         position: 'top-right',
-        timeout: 9000,
+        timeout: 12000,
         icon: 'chat',
         message: `Mensaje de ${msg.sender_name}: ${msg.text}`,
         actions: [
