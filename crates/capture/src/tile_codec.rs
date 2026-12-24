@@ -181,6 +181,8 @@ impl TileEncoder {
             }
         }
 
+        let changed_count = dirty_indices.len();
+
         // Auto-reparación progresiva:
         // 1) Tras un cambio de monitor o keyframe completo (`full_repair_remaining > 0`),
         //    recorre toda la pantalla suavemente (12 tiles/frame) incluso sin mover el ratón
@@ -224,7 +226,7 @@ impl TileEncoder {
         // (ej. minimizar/maximizar ventana), reducir temporalmente la calidad para que todo el
         // frame llegue en un solo golpe y luego la reparación progresiva devuelva la nitidez total.
         let is_big_transition =
-            !send_all && total_tiles > 0 && dirty_indices.len() * 100 / total_tiles >= 45;
+            !send_all && total_tiles > 0 && changed_count * 100 / total_tiles >= 45;
         let encode_q = if is_big_transition {
             self.full_repair_remaining = self.full_repair_remaining.max(total_tiles);
             q.saturating_sub(14).max(45)
