@@ -524,6 +524,22 @@ export async function clearSessionHistory(): Promise<void> {
   return invoke<void>('clear_session_history')
 }
 
+export async function listSavedPasswordHosts(): Promise<string[]> {
+  return invoke<string[]>('list_saved_password_hosts')
+}
+
+export async function getSavedHostPassword(deviceId: string): Promise<string | null> {
+  return invoke<string | null>('get_saved_host_password', { deviceId })
+}
+
+export async function saveHostPassword(deviceId: string, password: string): Promise<void> {
+  return invoke<void>('save_host_password', { deviceId, password })
+}
+
+export async function deleteSavedHostPassword(deviceId: string): Promise<void> {
+  return invoke<void>('delete_saved_host_password', { deviceId })
+}
+
 export async function installFromServer(identityUrl?: string): Promise<void> {
   return invoke<void>('install_from_server', { identityUrl: identityUrl ?? null })
 }

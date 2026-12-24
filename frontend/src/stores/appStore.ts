@@ -18,18 +18,22 @@ import {
   checkForUpdate,
   clearSessionHistory,
   connectSignaling,
+  deleteSavedHostPassword,
   fetchBrandConfig,
   fetchDeviceInfo,
   fetchServiceEndpoints,
   fetchSystemInfo,
   getInstallStatus,
+  getSavedHostPassword,
   getUnattendedSecurityStatus,
   installFromServer,
   installUpdate,
   isTauriRuntime,
+  listSavedPasswordHosts,
   loadRecentHosts as loadRecentHostsFromDisk,
   loadSessionHistory,
   registerDeviceOnline,
+  saveHostPassword,
   saveRecentHosts,
   setDeviceAlias,
   setFocusedSession,
@@ -350,6 +354,7 @@ export const useAppStore = defineStore('app', () => {
       startWithWindows.value = Boolean(installSt.start_with_windows)
       void hydrateRecentHostsFromDisk()
       void refreshSessionHistory()
+      void refreshSavedPasswordHosts()
       applyBrandCssVariables(loadedBrand)
       if (!localStorage.getItem('xisdesk_theme_mode')) {
         setTheme(loadedBrand.default_theme)
@@ -498,6 +503,52 @@ export const useAppStore = defineStore('app', () => {
     sessionHistory.value = []
     if (isTauriRuntime()) {
       await clearSessionHistory().catch(() => {})
+    }
+  }
+
+  const savedPasswordHosts = ref<string[]>([])
+
+  async function refreshSavedPasswordHosts(): Promise<void> {
+    if (!isTauriRuntime()) return
+    try {
+      savedPasswordHosts.value = await listSavedPasswordHosts()
+    } catch {
+      // ignorar
+    }
+  }
+
+  function hasSavedPassword(deviceId: string): boolean {
+    const clean = deviceId.replace(/\D/g, '')
+    return Boolean(clean && savedPasswordHosts.value.includes(clean))
+  }
+
+  async function getRememberedPassword(deviceId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null
+    const clean = deviceId.replace(/\D/g, '')
+    if (!clean) return null
+    try {
+      return await getSavedHostPassword(clean)
+    } catch {
+      return null
+    }
+  }
+
+  async function rememberHostPassword(deviceId: string, password: string): Promise<void> {
+    if (!isTauriRuntime()) return
+    const clean = deviceId.replace(/\D/g, '')
+    if (!clean || !password) return
+    await saveHostPassword(clean, password)
+    if (!savedPasswordHosts.value.includes(clean)) {
+      savedPasswordHosts.value = [...savedPasswordHosts.value, clean]
+    }
+  }
+
+  async function forgetHostPassword(deviceId: string): Promise<void> {
+    const clean = deviceId.replace(/\D/g, '')
+    if (!clean) return
+    savedPasswordHosts.value = savedPasswordHosts.value.filter((id) => id !== clean)
+    if (isTauriRuntime()) {
+      await deleteSavedHostPassword(clean).catch(() => {})
     }
   }
 
@@ -714,6 +765,12 @@ export const useAppStore = defineStore('app', () => {
     recordSessionStart,
     recordSessionEnd,
     clearHistory,
+    savedPasswordHosts,
+    refreshSavedPasswordHosts,
+    hasSavedPassword,
+    getRememberedPassword,
+    rememberHostPassword,
+    forgetHostPassword,
     installPortableApp,
     recordRecentHost,
     updateRecentThumbnail,

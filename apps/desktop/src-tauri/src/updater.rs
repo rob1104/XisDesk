@@ -241,9 +241,13 @@ pub async fn install_update_impl(
             .map_err(|e| format!("no se pudo guardar la actualización en Descargas: {e}"))?;
 
         // Ejecutar el nuevo binario/instalador directamente; si el sistema lo bloquea, abrir la carpeta.
+        // Para el instalador NSIS (!is_portable), usar /P (modo pasivo sin preguntar por desinstalar)
+        // y /R (relanzar XisDesk automáticamente al terminar).
         let mut cmd = std::process::Command::new(&target_exe);
         if is_portable {
             cmd.arg("--updated");
+        } else {
+            cmd.args(["/P", "/R"]);
         }
         match cmd.spawn() {
             Ok(_) => {

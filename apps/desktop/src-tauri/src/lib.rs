@@ -27,7 +27,9 @@ use xisdesk_network::{
     UpsertSavedDevicePayload,
 };
 use xisdesk_protocol::{ChatMessage, SignalingMessage, PROTOCOL_MAJOR, PROTOCOL_MINOR};
-use xisdesk_security::{generate_nonce_hex, hash_password, verify_password, DeviceKeypair};
+use xisdesk_security::{
+    generate_nonce_hex, hash_password, sha256_hex, verify_password, DeviceKeypair,
+};
 
 use crate::session_runner::{
     send_bye_via_relay, send_chat_via_relay, send_clipboard_via_relay, send_control_via_relay,
@@ -163,6 +165,7 @@ pub struct AppState {
     pub preferences_path: PathBuf,
     pub recent_hosts_path: PathBuf,
     pub history_path: PathBuf,
+    pub saved_passwords_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
     pub active_signaling_host: Mutex<Option<String>>,
     pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
@@ -1295,6 +1298,78 @@ fn clear_session_history(state: State<'_, AppState>) -> Result<(), String> {
     write_text_file_with_parent(&state.history_path, "[]")
 }
 
+fn xor_device_keystream(device_key_hex: &str, device_id: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut block_idx: u32 = 0;
+    let mut keystream = Vec::new();
+    while keystream.len() < data.len() {
+        let material = format!("xisdesk-pw-v1:{device_key_hex}:{device_id}:{block_idx}");
+        let digest = sha256_hex(material.as_bytes());
+        keystream.extend_from_slice(digest.as_bytes());
+        block_idx = block_idx.wrapping_add(1);
+    }
+    for (b, k) in data.iter().zip(keystream.iter()) {
+        out.push(b ^ k);
+    }
+    out
+}
+
+fn read_saved_passwords_map(path: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn list_saved_password_hosts(state: State<'_, AppState>) -> Vec<String> {
+    let map = read_saved_passwords_map(&state.saved_passwords_path);
+    let mut keys: Vec<String> = map.into_keys().collect();
+    keys.sort();
+    keys
+}
+
+#[tauri::command]
+fn get_saved_host_password(state: State<'_, AppState>, device_id: String) -> Option<String> {
+    let normalized = normalize_device_id(&device_id).ok()?;
+    let map = read_saved_passwords_map(&state.saved_passwords_path);
+    let encoded = map.get(&normalized)?;
+    let cipher = BASE64_STANDARD.decode(encoded.as_bytes()).ok()?;
+    let plain = xor_device_keystream(&state.keypair.public_key_hex(), &normalized, &cipher);
+    String::from_utf8(plain).ok()
+}
+
+#[tauri::command]
+fn save_host_password(
+    state: State<'_, AppState>,
+    device_id: String,
+    password: String,
+) -> Result<(), String> {
+    let normalized = normalize_device_id(&device_id).map_err(|e| e.to_string())?;
+    let mut map = read_saved_passwords_map(&state.saved_passwords_path);
+    if password.is_empty() {
+        map.remove(&normalized);
+    } else {
+        let cipher = xor_device_keystream(
+            &state.keypair.public_key_hex(),
+            &normalized,
+            password.as_bytes(),
+        );
+        map.insert(normalized, BASE64_STANDARD.encode(&cipher));
+    }
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    write_text_file_with_parent(&state.saved_passwords_path, &json)
+}
+
+#[tauri::command]
+fn delete_saved_host_password(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
+    let normalized = normalize_device_id(&device_id).map_err(|e| e.to_string())?;
+    let mut map = read_saved_passwords_map(&state.saved_passwords_path);
+    map.remove(&normalized);
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    write_text_file_with_parent(&state.saved_passwords_path, &json)
+}
+
 #[tauri::command]
 async fn install_from_server(
     app: AppHandle,
@@ -1456,6 +1531,7 @@ pub fn run() {
             let preferences_path = config_file(app.handle(), "user_preferences.json")?;
             let recent_hosts_path = config_file(app.handle(), "recent_hosts.json")?;
             let history_path = config_file(app.handle(), "session_history.json")?;
+            let saved_passwords_path = config_file(app.handle(), "saved_passwords.json")?;
             let minimize_to_tray = Arc::new(AtomicBool::new(stored_settings.minimize_to_tray));
 
             tracing::info!(
@@ -1524,6 +1600,7 @@ pub fn run() {
                 preferences_path,
                 recent_hosts_path,
                 history_path,
+                saved_passwords_path,
                 signaling_tx: AsyncMutex::new(None),
                 active_signaling_host: Mutex::new(None),
                 sessions: AsyncMutex::new(HashMap::new()),
@@ -1586,6 +1663,10 @@ pub fn run() {
             load_session_history,
             append_session_history,
             clear_session_history,
+            list_saved_password_hosts,
+            get_saved_host_password,
+            save_host_password,
+            delete_saved_host_password,
             install_from_server,
             check_for_update,
             install_update,

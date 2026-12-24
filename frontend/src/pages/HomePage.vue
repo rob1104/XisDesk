@@ -110,6 +110,9 @@ const hostChatUnread = ref(0)
 const passwordDialogOpen = ref(false)
 const pendingConnectTarget = ref('')
 const connectPassword = ref('')
+const rememberPassword = ref(false)
+const lastConnectUsedSavedPwd = ref(false)
+const lastConnectTarget = ref('')
 const passwordHint = ref('Introduce la contraseña de acceso desatendido o espera a que el usuario acepte tu solicitud.')
 
 // Diálogo visible mientras se espera que el anfitrión acepte la conexión
@@ -144,6 +147,7 @@ onMounted(async () => {
       waitingAcceptOpen.value = false
       pendingConnectTarget.value = ev.host_device_id
       connectPassword.value = ''
+      rememberPassword.value = store.hasSavedPassword(ev.host_device_id)
       passwordHint.value =
         'Este equipo permite contraseña de acceso desatendido. Introdúcela ahora o espera a que el usuario acepte manualmente.'
       passwordDialogOpen.value = true
@@ -154,6 +158,22 @@ onMounted(async () => {
       waitingAcceptOpen.value = false
       passwordDialogOpen.value = false
       statusMessage.value = null
+      const lowerReason = (ev.reason || '').toLowerCase()
+      if (
+        lastConnectUsedSavedPwd.value &&
+        lastConnectTarget.value &&
+        (lowerReason.includes('contraseña') || lowerReason.includes('password'))
+      ) {
+        lastConnectUsedSavedPwd.value = false
+        void store.forgetHostPassword(lastConnectTarget.value)
+        pendingConnectTarget.value = lastConnectTarget.value
+        connectPassword.value = ''
+        rememberPassword.value = true
+        passwordHint.value =
+          'La contraseña guardada para este equipo ya no es válida. Introduce la nueva contraseña.'
+        passwordDialogOpen.value = true
+        return
+      }
       statusError.value = formatFriendlyConnectionError(ev.reason)
     }),
   )
@@ -356,8 +376,21 @@ async function connectToId(targetId: string, pwd?: string): Promise<void> {
   }
   const clean = targetId.replace(/\D/g, '')
   const resolvedTarget = clean || targetId
+  lastConnectTarget.value = resolvedTarget
+  let effectivePwd = pwd
+  if (!effectivePwd) {
+    const savedPwd = await store.getRememberedPassword(resolvedTarget)
+    if (savedPwd) {
+      effectivePwd = savedPwd
+      lastConnectUsedSavedPwd.value = true
+    } else {
+      lastConnectUsedSavedPwd.value = false
+    }
+  } else {
+    lastConnectUsedSavedPwd.value = false
+  }
   try {
-    const sessionId = await requestRemoteSession(resolvedTarget, pwd)
+    const sessionId = await requestRemoteSession(resolvedTarget, effectivePwd)
     store.recordRecentHost(resolvedTarget)
     const saved = store.savedDevices.find((d) => d.device_id === resolvedTarget)
     waitingAcceptTarget.value = formatId(resolvedTarget)
@@ -373,9 +406,18 @@ async function connectToId(targetId: string, pwd?: string): Promise<void> {
 async function submitPasswordConnect(): Promise<void> {
   const target = pendingConnectTarget.value
   const pwd = connectPassword.value
+  const shouldRemember = rememberPassword.value
   passwordDialogOpen.value = false
   connectPassword.value = ''
+  if (shouldRemember && pwd) {
+    await store.rememberHostPassword(target, pwd).catch(() => {})
+  }
   await connectToId(target, pwd)
+}
+
+async function handleForgetPassword(deviceId: string): Promise<void> {
+  await store.forgetHostPassword(deviceId)
+  $q.notify({ type: 'info', icon: 'key_off', message: 'Contraseña guardada eliminada para este equipo.' })
 }
 
 function openAddDeviceDialog(): void {
@@ -1119,6 +1161,14 @@ async function handleHostDisconnect(): Promise<void> {
                         <q-item-section avatar><q-icon name="bookmark_add" size="18px" /></q-item-section>
                         <q-item-section>Guardar en cuenta</q-item-section>
                       </q-item>
+                      <q-item
+                        v-if="store.hasSavedPassword(rec.device_id)"
+                        clickable
+                        @click="handleForgetPassword(rec.device_id)"
+                      >
+                        <q-item-section avatar><q-icon name="key_off" size="18px" /></q-item-section>
+                        <q-item-section>Olvidar contraseña</q-item-section>
+                      </q-item>
                       <q-separator />
                       <q-item clickable @click="store.removeRecentHost(rec.device_id)">
                         <q-item-section avatar
@@ -1257,6 +1307,14 @@ async function handleHostDisconnect(): Promise<void> {
                       <q-item-section avatar><q-icon name="edit" size="18px" /></q-item-section>
                       <q-item-section>Renombrar / Grupo</q-item-section>
                     </q-item>
+                    <q-item
+                      v-if="store.hasSavedPassword(dev.device_id)"
+                      clickable
+                      @click="handleForgetPassword(dev.device_id)"
+                    >
+                      <q-item-section avatar><q-icon name="key_off" size="18px" /></q-item-section>
+                      <q-item-section>Olvidar contraseña</q-item-section>
+                    </q-item>
                     <q-separator />
                     <q-item clickable @click="deleteDevice(dev)">
                       <q-item-section avatar
@@ -1374,6 +1432,13 @@ async function handleHostDisconnect(): Promise<void> {
             label="Contraseña (opcional si aceptan manualmente)"
             autofocus
             @keyup.enter="submitPasswordConnect"
+          />
+          <q-checkbox
+            v-model="rememberPassword"
+            dense
+            color="primary"
+            label="Recordar contraseña para este equipo"
+            class="q-mt-sm"
           />
         </q-card-section>
         <q-card-actions align="right" class="q-px-md q-pb-md">
