@@ -190,7 +190,7 @@ impl TileEncoder {
         // 2) En operación normal con actividad, repara 2 tiles rotativos por frame; en reposo envía 0.
         if !send_all && total_tiles > 0 {
             let repair_count = if self.full_repair_remaining > 0 {
-                let per_frame = if q <= 60 { 6 } else { 12 };
+                let per_frame = if q <= 60 { 8 } else { 16 };
                 let n = self.full_repair_remaining.min(per_frame);
                 self.full_repair_remaining -= n;
                 n
@@ -222,14 +222,15 @@ impl TileEncoder {
             return Ok(Vec::new());
         }
 
-        // Compresión dinámica de transición (estilo AnyDesk): si cambia >=45% de la pantalla
-        // (ej. minimizar/maximizar ventana), reducir temporalmente la calidad para que todo el
-        // frame llegue en un solo golpe y luego la reparación progresiva devuelva la nitidez total.
+        // Compresión dinámica de transición (estilo AnyDesk): si cambia >=30% de la pantalla
+        // (ej. minimizar, maximizar o cerrar ventana), reducir temporalmente la calidad para que
+        // casi cada tile quepa en un solo datagrama UDP sin fragmentación y el frame completo llegue
+        // en un solo golpe atómico; luego la reparación progresiva devuelve la nitidez total.
         let is_big_transition =
-            !send_all && total_tiles > 0 && changed_count * 100 / total_tiles >= 45;
+            !send_all && total_tiles > 0 && changed_count * 100 / total_tiles >= 30;
         let encode_q = if is_big_transition {
             self.full_repair_remaining = self.full_repair_remaining.max(total_tiles);
-            q.saturating_sub(14).max(45)
+            q.saturating_sub(24).max(38)
         } else {
             q
         };
@@ -357,7 +358,7 @@ impl TileChunkReassembler {
         let pos = if let Some(p) = self.inflight.iter().position(|e| e.tile_seq == tile_seq) {
             p
         } else {
-            if self.inflight.len() >= 96 {
+            if self.inflight.len() >= 256 {
                 self.inflight.remove(0);
             }
             self.inflight.push(PendingTileChunks {

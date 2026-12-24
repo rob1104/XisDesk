@@ -117,13 +117,16 @@ struct PendingFile {
 }
 
 /// Doble buffer de tiles en Rust: acumula los tiles de un frame en `staging` y los promueve
-/// atómicamente a `ready` cuando llega `RELAY_MSG_VIDEO_FRAME_DONE` (o tras timeout de respaldo),
-/// evitando mosaicos a medio pintar al minimizar/maximizar ventanas.
+/// atómicamente a `ready` cuando llega `RELAY_MSG_VIDEO_FRAME_DONE` (deduplicado por `frame_id`)
+/// o tras un breve hueco sin tráfico si se perdió el paquete de cierre, evitando por completo
+/// el barrido fila por fila y los mosaicos al minimizar/cerrar ventanas.
 #[derive(Default)]
 pub struct TileFrameBuffer {
     staging: Vec<TilePacket>,
     ready: Vec<TilePacket>,
     staging_started_at: Option<std::time::Instant>,
+    last_tile_at: Option<std::time::Instant>,
+    last_committed_frame_id: u32,
 }
 
 impl TileFrameBuffer {
@@ -141,27 +144,44 @@ impl TileFrameBuffer {
     }
 
     pub fn push_tile(&mut self, tile: TilePacket) {
+        let now = std::time::Instant::now();
         if self.staging_started_at.is_none() {
-            self.staging_started_at = Some(std::time::Instant::now());
+            self.staging_started_at = Some(now);
         }
+        self.last_tile_at = Some(now);
         Self::upsert_into(&mut self.staging, tile);
     }
 
     pub fn commit_frame(&mut self) {
         let batch = std::mem::take(&mut self.staging);
         self.staging_started_at = None;
+        self.last_tile_at = None;
         for tile in batch {
             Self::upsert_into(&mut self.ready, tile);
         }
     }
 
+    pub fn commit_frame_id(&mut self, frame_id: u32) {
+        if frame_id != 0 && frame_id == self.last_committed_frame_id {
+            return;
+        }
+        if frame_id != 0 {
+            self.last_committed_frame_id = frame_id;
+        }
+        self.commit_frame();
+    }
+
     pub fn take_ready(&mut self) -> Vec<TilePacket> {
         if !self.staging.is_empty() {
-            let timed_out = self
-                .staging_started_at
-                .map(|t| t.elapsed() >= Duration::from_millis(320))
+            let idle_gap = self
+                .last_tile_at
+                .map(|t| t.elapsed() >= Duration::from_millis(45))
                 .unwrap_or(false);
-            if self.staging.len() <= 10 || timed_out {
+            let max_wait = self
+                .staging_started_at
+                .map(|t| t.elapsed() >= Duration::from_millis(220))
+                .unwrap_or(false);
+            if idle_gap || max_wait {
                 self.commit_frame();
             }
         }
@@ -225,7 +245,11 @@ fn handle_incoming_file_ack(file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>, packet: 
     }
 }
 
-fn resolve_target_path(app: &AppHandle, file_name: &str, is_clip_file: bool) -> Result<PathBuf, String> {
+fn resolve_target_path(
+    app: &AppHandle,
+    file_name: &str,
+    is_clip_file: bool,
+) -> Result<PathBuf, String> {
     let safe_rel = sanitize_relative_path(file_name).map_err(|e| e.to_string())?;
     let base_dir = if is_clip_file {
         app.path()
@@ -239,7 +263,9 @@ fn resolve_target_path(app: &AppHandle, file_name: &str, is_clip_file: bool) -> 
             .desktop_dir()
             .or_else(|_| app.path().download_dir())
             .or_else(|_| app.path().app_data_dir())
-            .map_err(|e| format!("no se pudo resolver carpeta destino (Escritorio/Descargas): {e}"))?
+            .map_err(|e| {
+                format!("no se pudo resolver carpeta destino (Escritorio/Descargas): {e}")
+            })?
     };
     Ok(base_dir.join(safe_rel))
 }
@@ -413,7 +439,10 @@ async fn handle_incoming_file_msg(
                 let is_clip_file = entry.is_clip_file;
                 let real_name = entry.display_name;
 
-                let save_result = entry.receiver.finalize_and_verify().map_err(|e| e.to_string());
+                let save_result = entry
+                    .receiver
+                    .finalize_and_verify()
+                    .map_err(|e| e.to_string());
                 let ack = encode_file_ack_packet(transfer_id, u64::MAX);
                 let _ = relay.send_opaque(&ack).await;
 
@@ -835,6 +864,7 @@ fn spawn_host_loops(
         let mut capture = WindowsDxgiCapture::new();
         let mut tile_encoder = TileEncoder::new();
         let mut tile_seq: u32 = 1;
+        let mut frame_id: u32 = 0;
         let mut uac_active_notified = false;
         let mut consecutive_capture_errs: u32 = 0;
         let mut last_full_frame_at: Option<std::time::Instant> = None;
@@ -888,8 +918,6 @@ fn spawn_host_loops(
                         tile_encoder.reset();
                         force_full_tx.store(true, Ordering::SeqCst);
                     }
-                    let is_large_burst = tiles.len() > 20;
-                    let is_very_large_burst = tiles.len() > 50;
                     let mut sent_dgrams: usize = 0;
                     'tiles_loop: for tile_pkt in &tiles {
                         let seq = tile_seq;
@@ -901,27 +929,28 @@ fn spawn_host_loops(
                                 break 'tiles_loop;
                             }
                             sent_dgrams += 1;
-                            if is_very_large_burst {
-                                // Pacing ligero anti-bufferbloat en keyframes completos para redes WAN.
-                                if sent_dgrams % 14 == 0 {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                }
-                            } else if is_large_burst {
-                                if sent_dgrams % 16 == 0 {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                }
-                            } else if sent_dgrams % 10 == 0 {
+                            // Evitar `sleep(1ms)` repetido en Windows (el timer default duerme ~15.6 ms
+                            // por llamada y provocaba barridos de >200 ms por frame). Ceder el executor
+                            // mantiene el ratón/teclado fluido y solo pausar 1 vez cada 72 datagramas en
+                            // ráfagas masivas (>120 datagramas).
+                            if sent_dgrams % 72 == 0 && tiles.len() > 60 {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            } else if sent_dgrams % 16 == 0 {
                                 tokio::task::yield_now().await;
                             }
                         }
                     }
                     if !tiles.is_empty() {
+                        frame_id = frame_id.wrapping_add(1);
+                        if frame_id == 0 {
+                            frame_id = 1;
+                        }
                         let mut done_pkt = [0u8; 5];
                         done_pkt[0] = RELAY_MSG_VIDEO_FRAME_DONE;
-                        done_pkt[1..5].copy_from_slice(&tile_seq.to_be_bytes());
+                        done_pkt[1..5].copy_from_slice(&frame_id.to_be_bytes());
                         let _ = relay_tx.send_opaque(&done_pkt).await;
-                        if tiles.len() > 10 {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        if tiles.len() > 6 {
+                            tokio::task::yield_now().await;
                             let _ = relay_tx.send_opaque(&done_pkt).await;
                         }
                     }
@@ -952,8 +981,7 @@ fn spawn_host_loops(
                 }
             }
 
-            let target_interval =
-                Duration::from_millis((1000u64 / u64::from(target_fps)).max(10));
+            let target_interval = Duration::from_millis((1000u64 / u64::from(target_fps)).max(10));
             let elapsed = tick_start.elapsed();
             if let Some(remaining) = target_interval.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
@@ -1187,8 +1215,7 @@ fn spawn_controller_loop(
             for attempt in 0..12u8 {
                 let wait_ms = if attempt == 0 { 800 } else { 1600 };
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                if stop_kf_warmup.load(Ordering::SeqCst)
-                    || got_frame_warmup.load(Ordering::SeqCst)
+                if stop_kf_warmup.load(Ordering::SeqCst) || got_frame_warmup.load(Ordering::SeqCst)
                 {
                     return;
                 }
@@ -1226,7 +1253,8 @@ fn spawn_controller_loop(
                                     st.chunks_rx += 1;
                                     st.frames_completed += 1;
                                     st.frames_decoded += 1;
-                                    st.last_res = format!("{}x{} Tiles", tile.canvas_w, tile.canvas_h);
+                                    st.last_res =
+                                        format!("{}x{} Tiles", tile.canvas_w, tile.canvas_h);
                                 }
                                 if let Ok(mut q) = pending_tiles.lock() {
                                     q.push_tile(tile);
@@ -1234,8 +1262,13 @@ fn spawn_controller_loop(
                             }
                         }
                         RELAY_MSG_VIDEO_FRAME_DONE => {
+                            let fid = if packet.len() >= 5 {
+                                u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]])
+                            } else {
+                                0
+                            };
                             if let Ok(mut q) = pending_tiles.lock() {
-                                q.commit_frame();
+                                q.commit_frame_id(fid);
                             }
                         }
                         RELAY_MSG_VIDEO_CHUNK => {
@@ -1366,7 +1399,9 @@ fn spawn_controller_loop(
                                     state: "remote_disconnected".to_string(),
                                     role: Some(PeerRole::Controller),
                                     relay_addr: None,
-                                    detail: Some("El equipo anfitrión finalizó la sesión.".to_string()),
+                                    detail: Some(
+                                        "El equipo anfitrión finalizó la sesión.".to_string(),
+                                    ),
                                 },
                             );
                             break;
@@ -1432,7 +1467,10 @@ pub async fn send_chat_via_relay(
 }
 
 fn current_file_ack(file_acks: &Arc<Mutex<HashMap<Uuid, u64>>>, transfer_id: Uuid) -> Option<u64> {
-    file_acks.lock().ok().and_then(|m| m.get(&transfer_id).copied())
+    file_acks
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&transfer_id).copied())
 }
 
 /// Envía un archivo desde disco en streaming (sin límite de tamaño, < 2 MiB RAM) con ventanas y ACK confiable.
