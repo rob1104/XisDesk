@@ -7,6 +7,9 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
+};
 use xisdesk_capture::{
     CaptureBackend, CaptureError, MonitorInfo, PixelFormat, RawFrame, ALL_MONITORS_ID,
 };
@@ -178,56 +181,78 @@ impl CaptureBackend for WindowsDxgiCapture {
             self.scratch_buf.resize(needed, 0);
         }
 
-        unsafe {
-            let screen_dc = GetDC(None);
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-            let old_obj = SelectObject(mem_dc, bitmap);
+        let capture_once = |buf: &mut [u8]| -> bool {
+            unsafe {
+                let screen_dc = GetDC(None);
+                if screen_dc.is_invalid() {
+                    return false;
+                }
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+                let old_obj = SelectObject(mem_dc, bitmap);
 
-            let blt_res = BitBlt(
-                mem_dc,
-                0,
-                0,
-                width,
-                height,
-                screen_dc,
-                monitor.offset_x,
-                monitor.offset_y,
-                SRCCOPY,
-            );
+                let blt_res = BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    width,
+                    height,
+                    screen_dc,
+                    monitor.offset_x,
+                    monitor.offset_y,
+                    SRCCOPY,
+                );
 
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        biHeight: -height, // top-down
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
+                };
+
+                let lines = if blt_res.is_ok() {
+                    GetDIBits(
+                        mem_dc,
+                        bitmap,
+                        0,
+                        monitor.height,
+                        Some(buf.as_mut_ptr().cast()),
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    )
+                } else {
+                    0
+                };
+
+                SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+
+                blt_res.is_ok() && lines > 0
+            }
+        };
+
+        if !capture_once(&mut self.scratch_buf) {
+            // Si saltó UAC o cambio de escritorio seguro, intentar acoplar el hilo al escritorio de entrada.
+            let synced = unsafe {
+                let access = DESKTOP_ACCESS_FLAGS(0x0001 | 0x0080 | 0x0100);
+                if let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) {
+                    let ok = SetThreadDesktop(desk).is_ok();
+                    let _ = CloseDesktop(desk);
+                    ok
+                } else {
+                    false
+                }
             };
-
-            let lines = GetDIBits(
-                mem_dc,
-                bitmap,
-                0,
-                monitor.height,
-                Some(self.scratch_buf.as_mut_ptr().cast()),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(bitmap);
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-
-            if blt_res.is_err() || lines == 0 {
-                return Err(CaptureError::Codec(
-                    "falló la captura de pantalla Win32 BitBlt/GetDIBits".to_string(),
-                ));
+            if !synced || !capture_once(&mut self.scratch_buf) {
+                return Err(CaptureError::Codec("UAC_SECURE_DESKTOP".to_string()));
             }
         }
 

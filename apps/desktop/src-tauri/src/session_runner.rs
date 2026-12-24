@@ -773,7 +773,6 @@ fn spawn_host_loops(
     // manteniendo el canal de ratón y teclado en una tarea totalmente independiente.
     let relay_tx = relay.clone();
     let stop_tx = stop_flag.clone();
-    let app_tx = app.clone();
     let settings_tx = settings.clone();
     let kf_tx = keyframe_requested.clone();
     let sid_tx = session_id.clone();
@@ -781,6 +780,8 @@ fn spawn_host_loops(
         let mut capture = WindowsDxgiCapture::new();
         let mut tile_encoder = TileEncoder::new();
         let mut tile_seq: u32 = 1;
+        let mut uac_active_notified = false;
+        let mut consecutive_capture_errs: u32 = 0;
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
@@ -810,6 +811,19 @@ fn spawn_host_loops(
 
             match frame_res {
                 Ok(Ok(tiles)) => {
+                    if uac_active_notified || consecutive_capture_errs > 0 {
+                        consecutive_capture_errs = 0;
+                        if uac_active_notified {
+                            uac_active_notified = false;
+                            let _ = send_control_via_relay(
+                                &relay_tx,
+                                &SessionControlCommand::UacStatus { active: false },
+                            )
+                            .await;
+                        }
+                        tile_encoder.reset();
+                        kf_tx.store(true, Ordering::SeqCst);
+                    }
                     let is_large_burst = tiles.len() > 20;
                     let mut sent_dgrams: usize = 0;
                     'tiles_loop: for tile_pkt in &tiles {
@@ -838,17 +852,25 @@ fn spawn_host_loops(
                     tracing::warn!(error = %err, "error al codificar tiles JPEG");
                 }
                 Err(err) => {
-                    let _ = app_tx.emit(
-                        "session-status",
-                        SessionStatusEvent {
-                            session_id: Some(sid_tx.clone()),
-                            state: "error".to_string(),
-                            role: Some(PeerRole::Host),
-                            relay_addr: None,
-                            detail: Some(err.to_string()),
-                        },
-                    );
-                    break;
+                    // En Windows, al aparecer UAC o cambiar al escritorio seguro (Winlogon),
+                    // BitBlt falla temporalmente. No cerrar la sesión: avisar al controlador y
+                    // reintentar hasta recuperar el escritorio automáticamente.
+                    consecutive_capture_errs = consecutive_capture_errs.saturating_add(1);
+                    if consecutive_capture_errs == 2 && !uac_active_notified {
+                        uac_active_notified = true;
+                        tracing::info!(
+                            error = %err,
+                            session_id = %sid_tx,
+                            "escritorio seguro/UAC detectado; pausando captura hasta recuperar acceso"
+                        );
+                        let _ = send_control_via_relay(
+                            &relay_tx,
+                            &SessionControlCommand::UacStatus { active: true },
+                        )
+                        .await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
                 }
             }
 
@@ -879,18 +901,37 @@ fn spawn_host_loops(
                             if let Ok(mut event) =
                                 serde_json::from_slice::<InputEvent>(&packet[1..])
                             {
-                                if let InputEvent::MouseMove {
-                                    ref mut x,
-                                    ref mut y,
-                                    monitor_id,
-                                } = event
-                                {
-                                    if let Ok(cache) = monitors_cache.lock() {
-                                        if let Some(m) = cache.iter().find(|m| m.id == monitor_id) {
-                                            *x += m.offset_x;
-                                            *y += m.offset_y;
+                                match event {
+                                    InputEvent::MouseMove {
+                                        ref mut x,
+                                        ref mut y,
+                                        monitor_id,
+                                    } => {
+                                        if let Ok(cache) = monitors_cache.lock() {
+                                            if let Some(m) =
+                                                cache.iter().find(|m| m.id == monitor_id)
+                                            {
+                                                *x += m.offset_x;
+                                                *y += m.offset_y;
+                                            }
                                         }
                                     }
+                                    InputEvent::MouseButton {
+                                        x: Some(ref mut x),
+                                        y: Some(ref mut y),
+                                        monitor_id: Some(monitor_id),
+                                        ..
+                                    } => {
+                                        if let Ok(cache) = monitors_cache.lock() {
+                                            if let Some(m) =
+                                                cache.iter().find(|m| m.id == monitor_id)
+                                            {
+                                                *x += m.offset_x;
+                                                *y += m.offset_y;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 if let Err(err) = input.inject(&event) {
                                     tracing::warn!(error = %err, "error al inyectar evento SendInput");
@@ -931,6 +972,7 @@ fn spawn_host_loops(
                                     | SessionControlCommand::SetVideoCodec { .. } => {
                                         keyframe_requested.store(true, Ordering::SeqCst);
                                     }
+                                    SessionControlCommand::UacStatus { .. } => {}
                                 }
                             }
                         }
@@ -1154,6 +1196,33 @@ fn spawn_controller_loop(
                                 serde_json::from_slice::<Vec<MonitorInfo>>(&packet[1..])
                             {
                                 let _ = app.emit("remote-monitors", monitors);
+                            }
+                        }
+                        RELAY_MSG_SESSION_CONTROL => {
+                            if let Ok(SessionControlCommand::UacStatus { active }) =
+                                serde_json::from_slice::<SessionControlCommand>(&packet[1..])
+                            {
+                                let _ = app.emit(
+                                    "session-status",
+                                    SessionStatusEvent {
+                                        session_id: Some(session_id.clone()),
+                                        state: if active {
+                                            "uac_active".to_string()
+                                        } else {
+                                            "uac_cleared".to_string()
+                                        },
+                                        role: Some(PeerRole::Controller),
+                                        relay_addr: None,
+                                        detail: if active {
+                                            Some(
+                                                "El equipo remoto muestra un diálogo protegido de Windows (UAC)."
+                                                    .to_string(),
+                                            )
+                                        } else {
+                                            None
+                                        },
+                                    },
+                                );
                             }
                         }
                         RELAY_MSG_CLIPBOARD_TEXT => {

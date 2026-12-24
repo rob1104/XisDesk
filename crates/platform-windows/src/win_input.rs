@@ -99,18 +99,22 @@ fn key_vk_input(vk: u16, pressed: bool) -> INPUT {
     }
 }
 
+fn normalize_virtual_coords(x: i32, y: i32) -> (i32, i32) {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+
+    let norm_x = ((i64::from(x - vx) * 65_535) / i64::from(vw)).clamp(0, 65_535) as i32;
+    let norm_y = ((i64::from(y - vy) * 65_535) / i64::from(vh)).clamp(0, 65_535) as i32;
+    (norm_x, norm_y)
+}
+
 impl InputBackend for WindowsSendInput {
     fn inject(&mut self, event: &InputEvent) -> xisdesk_input::Result<()> {
         match *event {
             InputEvent::MouseMove { x, y, .. } => {
-                let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-                let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-                let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-                let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-
-                let norm_x = ((i64::from(x - vx) * 65_535) / i64::from(vw)).clamp(0, 65_535) as i32;
-                let norm_y = ((i64::from(y - vy) * 65_535) / i64::from(vh)).clamp(0, 65_535) as i32;
-
+                let (norm_x, norm_y) = normalize_virtual_coords(x, y);
                 send_inputs(&[mouse_input(
                     norm_x,
                     norm_y,
@@ -118,7 +122,13 @@ impl InputBackend for WindowsSendInput {
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 )])
             }
-            InputEvent::MouseButton { button, pressed } => {
+            InputEvent::MouseButton {
+                button,
+                pressed,
+                x,
+                y,
+                ..
+            } => {
                 let (flags, data) = match (button, pressed) {
                     (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                     (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -131,7 +141,20 @@ impl InputBackend for WindowsSendInput {
                     (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
                     (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, 2),
                 };
-                send_inputs(&[mouse_input(0, 0, data, flags)])
+                if let (Some(cx), Some(cy)) = (x, y) {
+                    let (norm_x, norm_y) = normalize_virtual_coords(cx, cy);
+                    send_inputs(&[
+                        mouse_input(
+                            norm_x,
+                            norm_y,
+                            0,
+                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ),
+                        mouse_input(0, 0, data, flags),
+                    ])
+                } else {
+                    send_inputs(&[mouse_input(0, 0, data, flags)])
+                }
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
                 let mut inputs = Vec::with_capacity(2);

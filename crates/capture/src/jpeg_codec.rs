@@ -49,6 +49,10 @@ pub enum SessionControlCommand {
     SetVideoCodec {
         codec: String,
     },
+    /// Notifica al controlador si el escritorio remoto está mostrando un diálogo protegido (UAC / Secure Desktop).
+    UacStatus {
+        active: bool,
+    },
 }
 
 /// Hash rápido por muestreo para detectar frames idénticos y evitar recodificarlos.

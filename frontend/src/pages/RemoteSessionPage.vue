@@ -85,7 +85,9 @@ const frameCount = ref(0)
 const liveFps = ref(0)
 const shortcutsDialogOpen = ref(false)
 const waitingTooLong = ref(false)
+const uacActive = ref(false)
 let waitingTimer: ReturnType<typeof setTimeout> | null = null
+let moveTimer: ReturnType<typeof setTimeout> | null = null
 async function retryInitialFrame(): Promise<void> {
   waitingTooLong.value = false
   if (waitingTimer) clearTimeout(waitingTimer)
@@ -706,6 +708,11 @@ onMounted(async () => {
         disconnectedTitle.value = null
         disconnectedDetail.value = null
         reconnecting.value = false
+        uacActive.value = false
+      } else if (status.state === 'uac_active') {
+        uacActive.value = true
+      } else if (status.state === 'uac_cleared') {
+        uacActive.value = false
       } else if (status.state === 'remote_disconnected') {
         void stopRecordingAndSave()
         disconnectedTitle.value = 'Sesión finalizada'
@@ -760,6 +767,10 @@ onBeforeUnmount(() => {
   if (waitingTimer) {
     clearTimeout(waitingTimer)
     waitingTimer = null
+  }
+  if (moveTimer) {
+    clearTimeout(moveTimer)
+    moveTimer = null
   }
   void stopRecordingAndSave()
   releaseAllRemoteKeys()
@@ -1065,12 +1076,27 @@ function mapCoords(e: MouseEvent): { x: number; y: number } | null {
   }
 }
 
+const MOUSE_MOVE_INTERVAL_MS = 22
+
 function flushMouseMove(): void {
+  if (moveTimer) {
+    clearTimeout(moveTimer)
+    moveTimer = null
+  }
   if (moveInFlight || !pendingMove) return
+  const now = performance.now()
+  const wait = MOUSE_MOVE_INTERVAL_MS - (now - lastMoveSent)
+  if (wait > 0) {
+    moveTimer = setTimeout(() => {
+      moveTimer = null
+      flushMouseMove()
+    }, wait)
+    return
+  }
   const next = pendingMove
   pendingMove = null
   moveInFlight = true
-  lastMoveSent = performance.now()
+  lastMoveSent = now
   void sendInputEvent({
     type: 'mouse_move',
     x: next.x,
@@ -1090,7 +1116,7 @@ function handleMouseMove(e: MouseEvent): void {
   const coords = mapCoords(e)
   if (!coords) return
   pendingMove = coords
-  if (!moveInFlight && performance.now() - lastMoveSent >= 12) {
+  if (!moveInFlight && !moveTimer) {
     flushMouseMove()
   }
 }
@@ -1099,16 +1125,19 @@ function handleMouseButton(e: MouseEvent, pressed: boolean): void {
   const button = mapMouseButton(e.button)
   if (!button) return
   pendingMove = null
-  const coords = mapCoords(e)
-  if (coords) {
-    void sendInputEvent({
-      type: 'mouse_move',
-      x: coords.x,
-      y: coords.y,
-      monitor_id: selectedMonitorId.value,
-    }).catch(() => {})
+  if (moveTimer) {
+    clearTimeout(moveTimer)
+    moveTimer = null
   }
-  void sendInputEvent({ type: 'mouse_button', button, pressed }).catch(() => {})
+  const coords = mapCoords(e)
+  void sendInputEvent({
+    type: 'mouse_button',
+    button,
+    pressed,
+    x: coords?.x,
+    y: coords?.y,
+    monitor_id: coords ? selectedMonitorId.value : undefined,
+  }).catch(() => {})
 }
 
 async function handleWheel(e: WheelEvent): Promise<void> {
@@ -1628,6 +1657,18 @@ function isMyMessage(msg: ChatMessage): boolean {
         </div>
       </div>
 
+      <!-- Aviso flotante cuando el equipo anfitrión muestra un diálogo UAC / escritorio seguro -->
+      <div
+        v-if="uacActive && !disconnectedTitle"
+        class="uac-banner row items-center no-wrap q-gutter-sm q-px-md q-py-sm shadow-6"
+      >
+        <q-icon name="admin_panel_settings" color="warning" size="22px" />
+        <div class="text-caption text-white">
+          <strong>Diálogo protegido de Windows (UAC) activo</strong> en el equipo remoto.
+          La imagen se reanudará automáticamente al aceptarlo o cerrarlo.
+        </div>
+      </div>
+
       <!-- Tarjeta profesional de aviso de desconexión / error con reconexión rápida -->
       <div v-if="disconnectedTitle" class="disconnect-overlay flex flex-center q-pa-md">
         <q-card flat class="disconnect-card q-pa-lg text-center">
@@ -1807,6 +1848,18 @@ function isMyMessage(msg: ChatMessage): boolean {
 .quality-dot--poor {
   background: #ef4444;
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.75);
+}
+.uac-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  max-width: 540px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  pointer-events: none;
 }
 .remote-shell {
   position: relative;

@@ -48,11 +48,32 @@ pub enum SpecialCombo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
-    MouseMove { x: i32, y: i32, monitor_id: u32 },
-    MouseButton { button: MouseButton, pressed: bool },
-    MouseWheel { delta_x: i32, delta_y: i32 },
-    Key { scan_code: u16, pressed: bool },
-    SpecialCombo { combo: SpecialCombo },
+    MouseMove {
+        x: i32,
+        y: i32,
+        monitor_id: u32,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        monitor_id: Option<u32>,
+    },
+    MouseWheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
+    Key {
+        scan_code: u16,
+        pressed: bool,
+    },
+    SpecialCombo {
+        combo: SpecialCombo,
+    },
 }
 
 /// Convierte coordenadas del viewport del cliente a la resolución del monitor remoto.

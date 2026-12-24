@@ -112,6 +112,11 @@ const pendingConnectTarget = ref('')
 const connectPassword = ref('')
 const passwordHint = ref('Introduce la contraseña de acceso desatendido o espera a que el usuario acepte tu solicitud.')
 
+// Diálogo visible mientras se espera que el anfitrión acepte la conexión
+const waitingAcceptOpen = ref(false)
+const waitingAcceptTarget = ref('')
+const waitingAcceptLabel = ref('')
+
 // Diálogo para guardar / renombrar / agrupar dispositivo
 const editDialogOpen = ref(false)
 const editDeviceId = ref('')
@@ -136,6 +141,7 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listenSessionAuthRequired((ev) => {
+      waitingAcceptOpen.value = false
       pendingConnectTarget.value = ev.host_device_id
       connectPassword.value = ''
       passwordHint.value =
@@ -145,6 +151,7 @@ onMounted(async () => {
   )
   unlisteners.push(
     await listenSessionRejected((ev) => {
+      waitingAcceptOpen.value = false
       passwordDialogOpen.value = false
       statusMessage.value = null
       statusError.value = formatFriendlyConnectionError(ev.reason)
@@ -158,6 +165,7 @@ onMounted(async () => {
   unlisteners.push(
     await listenSessionStatus((ev) => {
       if (ev.state === 'active' && ev.role === 'controller') {
+        waitingAcceptOpen.value = false
         passwordDialogOpen.value = false
         statusError.value = null
         statusMessage.value = null
@@ -175,6 +183,7 @@ onMounted(async () => {
         hostChatOpen.value = false
         hostChatMessages.value = []
       } else if (ev.state === 'error' && ev.detail) {
+        waitingAcceptOpen.value = false
         statusMessage.value = null
         statusError.value = formatFriendlyConnectionError(ev.detail)
       } else if (ev.state === 'signaling_disconnected') {
@@ -346,11 +355,17 @@ async function connectToId(targetId: string, pwd?: string): Promise<void> {
     return
   }
   const clean = targetId.replace(/\D/g, '')
+  const resolvedTarget = clean || targetId
   try {
-    const sessionId = await requestRemoteSession(clean || targetId, pwd)
-    store.recordRecentHost(clean || targetId)
-    statusMessage.value = `Solicitud enviada a ${formatId(clean || targetId)} (sesión ${sessionId.slice(0, 8)}…).`
+    const sessionId = await requestRemoteSession(resolvedTarget, pwd)
+    store.recordRecentHost(resolvedTarget)
+    const saved = store.savedDevices.find((d) => d.device_id === resolvedTarget)
+    waitingAcceptTarget.value = formatId(resolvedTarget)
+    waitingAcceptLabel.value = saved?.custom_name || formatId(resolvedTarget)
+    waitingAcceptOpen.value = true
+    statusMessage.value = `Esperando aceptación de ${waitingAcceptLabel.value} (sesión ${sessionId.slice(0, 8)}…).`
   } catch (err) {
+    waitingAcceptOpen.value = false
     statusError.value = err instanceof Error ? err.message : String(err)
   }
 }
@@ -1312,6 +1327,37 @@ async function handleHostDisconnect(): Promise<void> {
     </div>
 
     <!-- Diálogo: Conectar con contraseña (se abre automáticamente si el host tiene contraseña) -->
+    <!-- Diálogo visible mientras se espera aceptación del equipo anfitrión -->
+    <q-dialog v-model="waitingAcceptOpen">
+      <q-card style="min-width: 390px" class="q-pa-sm">
+        <q-card-section class="row items-center no-wrap q-gutter-md">
+          <q-spinner-rings color="primary" size="42px" />
+          <div>
+            <div class="text-h6">Esperando aceptación…</div>
+            <div class="text-caption text-grey mono-id">
+              {{ waitingAcceptLabel }}
+              <span v-if="waitingAcceptLabel !== waitingAcceptTarget">
+                ({{ waitingAcceptTarget }})
+              </span>
+            </div>
+          </div>
+        </q-card-section>
+        <q-card-section class="q-pt-none text-body2">
+          Se envió la solicitud de conexión. Esperando a que el usuario en el equipo remoto acepte
+          la sesión en su pantalla.
+        </q-card-section>
+        <q-card-actions align="right" class="q-px-md q-pb-sm">
+          <q-btn
+            flat
+            no-caps
+            color="grey"
+            label="Ocultar aviso"
+            @click="waitingAcceptOpen = false"
+          />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
     <q-dialog v-model="passwordDialogOpen">
       <q-card style="min-width: 380px">
         <q-card-section>

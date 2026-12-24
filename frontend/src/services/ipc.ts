@@ -96,7 +96,14 @@ export type SpecialCombo = 'ctrl_alt_del' | 'win_lock' | 'alt_tab' | 'ctrl_shift
 
 export type InputEvent =
   | { type: 'mouse_move'; x: number; y: number; monitor_id: number }
-  | { type: 'mouse_button'; button: MouseButton; pressed: boolean }
+  | {
+      type: 'mouse_button'
+      button: MouseButton
+      pressed: boolean
+      x?: number
+      y?: number
+      monitor_id?: number
+    }
   | { type: 'mouse_wheel'; delta_x: number; delta_y: number }
   | { type: 'key'; scan_code: number; pressed: boolean }
   | { type: 'special_combo'; combo: SpecialCombo }
