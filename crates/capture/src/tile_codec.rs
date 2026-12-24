@@ -186,7 +186,8 @@ impl TileEncoder {
         // 2) En operación normal con actividad, repara 2 tiles rotativos por frame; en reposo envía 0.
         if !send_all && total_tiles > 0 {
             let repair_count = if self.full_repair_remaining > 0 {
-                let n = self.full_repair_remaining.min(12);
+                let per_frame = if q <= 60 { 6 } else { 12 };
+                let n = self.full_repair_remaining.min(per_frame);
                 self.full_repair_remaining -= n;
                 n
             } else if !dirty_indices.is_empty() {

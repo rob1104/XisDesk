@@ -749,8 +749,9 @@ fn spawn_host_loops(
     let settings = Arc::new(Mutex::new(HostStreamSettings::default()));
     let monitors_cache = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
     let keyframe_requested = Arc::new(AtomicBool::new(true));
+    let force_immediate_full = Arc::new(AtomicBool::new(true));
 
-    // Enviar lista inicial de monitores al controlador (y repetir a los 600 ms por si aún estaba montando).
+    // Enviar lista inicial de monitores al controlador (y repetir a los 800 ms por si aún estaba montando).
     let relay_mon = relay.clone();
     let cache_init = monitors_cache.clone();
     let stop_mon = stop_flag.clone();
@@ -759,7 +760,7 @@ fn spawn_host_loops(
         if let Ok(mut g) = cache_init.lock() {
             *g = list;
         }
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         if !stop_mon.load(Ordering::SeqCst) {
             let list = send_monitor_list(&relay_mon).await;
             if let Ok(mut g) = cache_init.lock() {
@@ -775,6 +776,7 @@ fn spawn_host_loops(
     let stop_tx = stop_flag.clone();
     let settings_tx = settings.clone();
     let kf_tx = keyframe_requested.clone();
+    let force_full_tx = force_immediate_full.clone();
     let sid_tx = session_id.clone();
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
@@ -782,12 +784,21 @@ fn spawn_host_loops(
         let mut tile_seq: u32 = 1;
         let mut uac_active_notified = false;
         let mut consecutive_capture_errs: u32 = 0;
+        let mut last_full_frame_at: Option<std::time::Instant> = None;
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
             let current = settings_tx.lock().map(|g| g.clone()).unwrap_or_default();
             let target_fps = current.fps.clamp(5, 60);
-            let want_full = kf_tx.swap(false, Ordering::SeqCst);
+            let immediate = force_full_tx.swap(false, Ordering::SeqCst);
+            let requested = kf_tx.swap(false, Ordering::SeqCst);
+            let cooldown_ok = last_full_frame_at
+                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                .unwrap_or(true);
+            let want_full = immediate || (requested && cooldown_ok);
+            if want_full {
+                last_full_frame_at = Some(std::time::Instant::now());
+            }
 
             let work = tokio::task::spawn_blocking(move || {
                 let _ = capture.select_monitor(current.selected_monitor);
@@ -822,9 +833,10 @@ fn spawn_host_loops(
                             .await;
                         }
                         tile_encoder.reset();
-                        kf_tx.store(true, Ordering::SeqCst);
+                        force_full_tx.store(true, Ordering::SeqCst);
                     }
                     let is_large_burst = tiles.len() > 20;
+                    let is_very_large_burst = tiles.len() > 50;
                     let mut sent_dgrams: usize = 0;
                     'tiles_loop: for tile_pkt in &tiles {
                         let seq = tile_seq;
@@ -836,9 +848,12 @@ fn spawn_host_loops(
                                 break 'tiles_loop;
                             }
                             sent_dgrams += 1;
-                            if is_large_burst {
-                                // Ritmo suave en ráfagas grandes (keyframe inicial o multimonitor)
-                                // para evitar descartes en routers NAT/ISP por Internet.
+                            if is_very_large_burst {
+                                // Pacing anti-bufferbloat en keyframes completos para redes WAN lentas.
+                                if sent_dgrams % 10 == 0 {
+                                    tokio::time::sleep(Duration::from_millis(3)).await;
+                                }
+                            } else if is_large_burst {
                                 if sent_dgrams % 12 == 0 {
                                     tokio::time::sleep(Duration::from_millis(2)).await;
                                 }
@@ -947,26 +962,36 @@ fn spawn_host_loops(
                                         if let Ok(mut g) = settings.lock() {
                                             g.selected_monitor = monitor_id;
                                         }
-                                        keyframe_requested.store(true, Ordering::SeqCst);
+                                        force_immediate_full.store(true, Ordering::SeqCst);
                                     }
                                     SessionControlCommand::SetQuality {
                                         max_width,
                                         jpeg_quality,
                                         fps,
                                     } => {
+                                        let new_w = max_width.clamp(0, 3840);
+                                        let new_q = jpeg_quality.clamp(35, 92);
+                                        let new_fps = fps.clamp(5, 60);
+                                        let mut visual_changed = false;
                                         if let Ok(mut g) = settings.lock() {
-                                            g.max_width = max_width.clamp(0, 3840);
-                                            g.jpeg_quality = jpeg_quality.clamp(35, 92);
-                                            g.fps = fps.clamp(5, 60);
+                                            if g.max_width != new_w
+                                                || g.jpeg_quality.abs_diff(new_q) >= 6
+                                            {
+                                                visual_changed = true;
+                                            }
+                                            g.max_width = new_w;
+                                            g.jpeg_quality = new_q;
+                                            g.fps = new_fps;
                                         }
-                                        keyframe_requested.store(true, Ordering::SeqCst);
+                                        if visual_changed {
+                                            force_immediate_full.store(true, Ordering::SeqCst);
+                                        }
                                     }
                                     SessionControlCommand::RequestMonitors => {
                                         let list = send_monitor_list(&relay_rx).await;
                                         if let Ok(mut g) = monitors_cache.lock() {
                                             *g = list;
                                         }
-                                        keyframe_requested.store(true, Ordering::SeqCst);
                                     }
                                     SessionControlCommand::RequestKeyframe
                                     | SessionControlCommand::SetVideoCodec { .. } => {
@@ -1096,8 +1121,8 @@ fn spawn_controller_loop(
         let stop_kf_warmup = stop_flag.clone();
         let got_frame_warmup = got_first_frame.clone();
         tokio::spawn(async move {
-            for attempt in 0..15u8 {
-                let wait_ms = if attempt == 0 { 450 } else { 1200 };
+            for attempt in 0..12u8 {
+                let wait_ms = if attempt == 0 { 800 } else { 1600 };
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 if stop_kf_warmup.load(Ordering::SeqCst)
                     || got_frame_warmup.load(Ordering::SeqCst)

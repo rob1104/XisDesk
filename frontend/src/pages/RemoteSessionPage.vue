@@ -107,11 +107,12 @@ const qualityHealth = computed<'good' | 'fair' | 'poor'>(() => {
 })
 function optimizeForSpeed(): void {
   qualityPreset.value = 'low'
+  targetFps.value = 15
   void applyQuality()
   $q.notify({
     type: 'info',
     icon: 'speed',
-    message: 'Calidad optimizada para velocidad y baja latencia.',
+    message: 'Modo red lenta activado (15 fps, compresión optimizada).',
   })
 }
 const videoStats = ref<VideoStats | null>(null)
@@ -953,7 +954,7 @@ async function handleSelectMonitor(id: number): Promise<void> {
 async function applyQuality(): Promise<void> {
   const settings =
     qualityPreset.value === 'low'
-      ? { maxWidth: 1024, jpegQuality: 70 }
+      ? { maxWidth: 1152, jpegQuality: 54 }
       : qualityPreset.value === 'balanced'
         ? { maxWidth: 1440, jpegQuality: 78 }
         : qualityPreset.value === 'native'
