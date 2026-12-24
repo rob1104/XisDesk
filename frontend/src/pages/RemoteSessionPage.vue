@@ -84,6 +84,19 @@ const remoteHeight = ref(0)
 const frameCount = ref(0)
 const liveFps = ref(0)
 const shortcutsDialogOpen = ref(false)
+const waitingTooLong = ref(false)
+let waitingTimer: ReturnType<typeof setTimeout> | null = null
+async function retryInitialFrame(): Promise<void> {
+  waitingTooLong.value = false
+  if (waitingTimer) clearTimeout(waitingTimer)
+  waitingTimer = setTimeout(() => {
+    if (!hasH264Frame.value && !frameDataUrl.value && !disconnectedTitle.value) {
+      waitingTooLong.value = true
+    }
+  }, 8000)
+  await requestRemoteMonitors().catch(() => {})
+  await requestRemoteKeyframe().catch(() => {})
+}
 const qualityHealth = computed<'good' | 'fair' | 'poor'>(() => {
   if (liveFps.value >= 18) return 'good'
   if (liveFps.value >= 9) return 'fair'
@@ -616,8 +629,7 @@ onMounted(async () => {
     }),
   )
 
-  void requestRemoteMonitors().catch(() => {})
-  void requestRemoteKeyframe().catch(() => {})
+  void retryInitialFrame()
 
   // Tauri 2 intercepta el drag-and-drop nativo en WebView2: escuchar onDragDropEvent sin bloquear si falla.
   try {
@@ -745,6 +757,10 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  if (waitingTimer) {
+    clearTimeout(waitingTimer)
+    waitingTimer = null
+  }
   void stopRecordingAndSave()
   releaseAllRemoteKeys()
   renderLoopActive = false
@@ -1588,6 +1604,27 @@ function isMyMessage(msg: ChatMessage): boolean {
         <div class="text-h6 text-grey-2">Conectando con el escritorio remoto…</div>
         <div class="text-body2 text-grey-5 q-mt-xs" style="max-width: 460px">
           Esperando la primera imagen del equipo anfitrión.
+        </div>
+        <div
+          v-if="waitingTooLong"
+          class="column items-center q-mt-md q-pa-md rounded-borders"
+          style="max-width: 480px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1)"
+        >
+          <div class="text-caption text-grey-4 q-mb-sm">
+            Está tardando más de lo normal. Si te conectas desde fuera de la red local, verifica que
+            el puerto <strong>UDP 4433</strong> esté reenviado al servidor y que ambos equipos
+            tengan la última versión.
+          </div>
+          <q-btn
+            unelevated
+            dense
+            no-caps
+            size="sm"
+            color="primary"
+            icon="refresh"
+            label="Reintentar imagen"
+            @click="retryInitialFrame"
+          />
         </div>
       </div>
 

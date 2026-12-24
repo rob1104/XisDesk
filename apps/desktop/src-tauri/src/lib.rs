@@ -164,6 +164,7 @@ pub struct AppState {
     pub recent_hosts_path: PathBuf,
     pub history_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
+    pub active_signaling_host: Mutex<Option<String>>,
     pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
     pub focused_session_id: Mutex<Option<String>>,
     pub minimize_to_tray: Arc<AtomicBool>,
@@ -416,6 +417,10 @@ async fn connect_signaling(
         .await
         .map_err(|err| err.to_string())?;
 
+    if let Ok(mut host_guard) = state.active_signaling_host.lock() {
+        *host_guard = extract_host_from_url(&url);
+    }
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SignalingMessage>();
     *state.signaling_tx.lock().await = Some(tx);
 
@@ -574,7 +579,24 @@ async fn handle_signaling_event(app: &AppHandle, msg: SignalingMessage) {
             ..
         } => {
             let sid_str = session_id.to_string();
-            match start_relay_session(app.clone(), session_id, relay_addr, relay_ticket, role).await
+            let sig_host = {
+                let state = app.state::<AppState>();
+                state
+                    .active_signaling_host
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+            };
+            let effective_relay = resolve_effective_relay_addr(&relay_addr, sig_host.as_deref());
+            if effective_relay != relay_addr {
+                tracing::info!(
+                    announced = %relay_addr,
+                    effective = %effective_relay,
+                    "relay_addr privado sustituido por host público de signaling"
+                );
+            }
+            match start_relay_session(app.clone(), session_id, effective_relay, relay_ticket, role)
+                .await
             {
                 Ok(active) => {
                     let state = app.state::<AppState>();
@@ -1332,6 +1354,60 @@ async fn install_update(
     .await
 }
 
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .split_once("://")
+        .map(|(_, after)| after)
+        .unwrap_or(url);
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") {
+        return true;
+    }
+    match lower.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+fn resolve_effective_relay_addr(relay_addr: &str, signaling_host: Option<&str>) -> String {
+    let Some(sig_host) = signaling_host else {
+        return relay_addr.to_string();
+    };
+    if is_private_or_loopback_host(sig_host) {
+        return relay_addr.to_string();
+    }
+    let (relay_host, relay_port) = match relay_addr.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(&['[', ']'][..]), p),
+        None => (relay_addr, "4433"),
+    };
+    if is_private_or_loopback_host(relay_host) {
+        format!("{sig_host}:{relay_port}")
+    } else {
+        relay_addr.to_string()
+    }
+}
+
 fn config_file(app: &tauri::AppHandle, filename: &str) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -1449,6 +1525,7 @@ pub fn run() {
                 recent_hosts_path,
                 history_path,
                 signaling_tx: AsyncMutex::new(None),
+                active_signaling_host: Mutex::new(None),
                 sessions: AsyncMutex::new(HashMap::new()),
                 focused_session_id: Mutex::new(None),
                 minimize_to_tray,

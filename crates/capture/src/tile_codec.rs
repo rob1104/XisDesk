@@ -18,6 +18,12 @@ use crate::{CaptureError, PixelFormat, RawFrame, Result};
 
 /// Tag UDP en el Relay ciego para un bloque JPEG independiente (*Dirty Tile*).
 pub const RELAY_MSG_VIDEO_TILE: u8 = 0x1A;
+/// Tag UDP para un fragmento MTU-safe de un `RELAY_MSG_VIDEO_TILE` cuando supera 1180 bytes:
+/// `[tag:1][tile_seq:4][chunk_idx:1][total_chunks:1][slice...]` = 7 bytes de cabecera.
+pub const RELAY_MSG_VIDEO_TILE_CHUNK: u8 = 0x1D;
+pub const TILE_CHUNK_HEADER_LEN: usize = 7;
+/// Tamaño máximo por datagrama UDP en WAN (1180 + 7 + 17 relay + 28 IP/UDP = 1232 B < MTU 1280/1500).
+pub const TILE_UDP_MAX_PAYLOAD: usize = 1180;
 /// Cabecera binaria del datagrama UDP:
 /// `[tag:1][canvas_w:2][canvas_h:2][x:2][y:2][tile_w:2][tile_h:2]` = 13 bytes.
 pub const TILE_HEADER_LEN: usize = 13;
@@ -276,6 +282,100 @@ pub fn unpack_tile_packet(packet: &[u8]) -> Option<TilePacket> {
     })
 }
 
+/// Divide un `RELAY_MSG_VIDEO_TILE` en datagramas MTU-safe (`<= TILE_UDP_MAX_PAYLOAD`) para WAN.
+/// Si el tile ya cabe en un solo datagrama seguro, se devuelve tal cual (cero overhead).
+pub fn split_tile_packet_for_udp(tile_pkt: &[u8], tile_seq: u32) -> Vec<Vec<u8>> {
+    if tile_pkt.len() <= TILE_UDP_MAX_PAYLOAD {
+        return vec![tile_pkt.to_vec()];
+    }
+    let total = tile_pkt.len().div_ceil(TILE_UDP_MAX_PAYLOAD);
+    if total == 0 || total > usize::from(u8::MAX) {
+        return Vec::new();
+    }
+    let total_u8 = total as u8;
+    let mut out = Vec::with_capacity(total);
+    for (idx, slice) in tile_pkt.chunks(TILE_UDP_MAX_PAYLOAD).enumerate() {
+        let mut buf = Vec::with_capacity(TILE_CHUNK_HEADER_LEN + slice.len());
+        buf.push(RELAY_MSG_VIDEO_TILE_CHUNK);
+        buf.extend_from_slice(&tile_seq.to_be_bytes());
+        buf.push(idx as u8);
+        buf.push(total_u8);
+        buf.extend_from_slice(slice);
+        out.push(buf);
+    }
+    out
+}
+
+#[derive(Debug)]
+struct PendingTileChunks {
+    tile_seq: u32,
+    total_chunks: u8,
+    received: u8,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+/// Reensambla fragmentos `RELAY_MSG_VIDEO_TILE_CHUNK` tolerando desorden en Internet.
+#[derive(Debug, Default)]
+pub struct TileChunkReassembler {
+    inflight: Vec<PendingTileChunks>,
+}
+
+impl TileChunkReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_chunk(&mut self, packet: &[u8]) -> Option<TilePacket> {
+        if packet.len() <= TILE_CHUNK_HEADER_LEN || packet[0] != RELAY_MSG_VIDEO_TILE_CHUNK {
+            return None;
+        }
+        let tile_seq = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+        let chunk_idx = packet[5];
+        let total_chunks = packet[6];
+        if total_chunks == 0 || chunk_idx >= total_chunks {
+            return None;
+        }
+
+        let pos = if let Some(p) = self.inflight.iter().position(|e| e.tile_seq == tile_seq) {
+            p
+        } else {
+            if self.inflight.len() >= 96 {
+                self.inflight.remove(0);
+            }
+            self.inflight.push(PendingTileChunks {
+                tile_seq,
+                total_chunks,
+                received: 0,
+                parts: vec![None; usize::from(total_chunks)],
+            });
+            self.inflight.len() - 1
+        };
+
+        let entry = &mut self.inflight[pos];
+        if entry.total_chunks != total_chunks {
+            self.inflight.remove(pos);
+            return None;
+        }
+        let idx = usize::from(chunk_idx);
+        if entry.parts[idx].is_none() {
+            entry.parts[idx] = Some(packet[TILE_CHUNK_HEADER_LEN..].to_vec());
+            entry.received = entry.received.saturating_add(1);
+        }
+
+        if entry.received == entry.total_chunks {
+            let done = self.inflight.remove(pos);
+            let total_len: usize = done.parts.iter().flatten().map(|p| p.len()).sum();
+            let mut full = Vec::with_capacity(total_len);
+            for part in done.parts.into_iter().flatten() {
+                full.extend_from_slice(&part);
+            }
+            return unpack_tile_packet(&full);
+        }
+
+        None
+    }
+}
+
 /// Empaqueta un lote de `TilePacket` en binario crudo para `pull_latest_video_frame` (cero Base64/JSON):
 /// `[magic:1 = b'T'][canvas_w:2 LE][canvas_h:2 LE][count:2 LE]`
 /// seguido de `count` entradas `[x:2 LE][y:2 LE][w:2 LE][h:2 LE][jpeg_len:4 LE][jpeg...]`.
@@ -480,5 +580,33 @@ mod tests {
         let count = u16::from_le_bytes([ipc[5], ipc[6]]);
         assert_eq!((cw, ch, count), (640, 320, unpacked.len() as u16));
         Ok(())
+    }
+
+    #[test]
+    fn tile_chunk_split_and_reassemble_out_of_order() {
+        let mut raw_tile = vec![RELAY_MSG_VIDEO_TILE];
+        raw_tile.extend_from_slice(&1920u16.to_be_bytes());
+        raw_tile.extend_from_slice(&1080u16.to_be_bytes());
+        raw_tile.extend_from_slice(&320u16.to_be_bytes());
+        raw_tile.extend_from_slice(&160u16.to_be_bytes());
+        raw_tile.extend_from_slice(&160u16.to_be_bytes());
+        raw_tile.extend_from_slice(&160u16.to_be_bytes());
+        raw_tile.extend(vec![0xABu8; 3100]);
+
+        let chunks = split_tile_packet_for_udp(&raw_tile, 42);
+        assert_eq!(chunks.len(), 3);
+        for c in &chunks {
+            assert!(c.len() <= TILE_UDP_MAX_PAYLOAD + TILE_CHUNK_HEADER_LEN);
+        }
+
+        let mut reasm = TileChunkReassembler::new();
+        assert!(reasm.push_chunk(&chunks[2]).is_none());
+        assert!(reasm.push_chunk(&chunks[0]).is_none());
+        let done = reasm.push_chunk(&chunks[1]).expect("tile reensamblado");
+        assert_eq!(
+            (done.canvas_w, done.canvas_h, done.x, done.y),
+            (1920, 1080, 320, 160)
+        );
+        assert_eq!(done.jpeg.len(), 3100);
     }
 }

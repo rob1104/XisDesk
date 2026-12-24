@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use xisdesk_capture::{
-    unpack_relay_video_packet, unpack_tile_packet, CaptureBackend, MonitorInfo,
-    SessionControlCommand, TileEncoder, TilePacket, VideoFrameReassembler, RELAY_MSG_CHAT,
-    RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK, RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT,
-    RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE, RELAY_MSG_SESSION_CONTROL,
-    RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE,
+    split_tile_packet_for_udp, unpack_relay_video_packet, unpack_tile_packet, CaptureBackend,
+    MonitorInfo, SessionControlCommand, TileChunkReassembler, TileEncoder, TilePacket,
+    VideoFrameReassembler, RELAY_MSG_CHAT, RELAY_MSG_CLIPBOARD_TEXT, RELAY_MSG_FILE_BIN_CHUNK,
+    RELAY_MSG_FILE_MSG, RELAY_MSG_INPUT_EVENT, RELAY_MSG_MONITOR_LIST, RELAY_MSG_SESSION_BYE,
+    RELAY_MSG_SESSION_CONTROL, RELAY_MSG_VIDEO_CHUNK, RELAY_MSG_VIDEO_JPEG, RELAY_MSG_VIDEO_TILE,
+    RELAY_MSG_VIDEO_TILE_CHUNK,
 };
 use xisdesk_file_transfer::{sanitize_relative_path, DiskTransferReceiver, FileTransferMessage};
 use xisdesk_input::{InputBackend, InputEvent};
@@ -632,10 +633,15 @@ pub async fn start_relay_session(
     compact_ticket: String,
     role: PeerRole,
 ) -> Result<ActiveSession, String> {
-    let relay_addr: SocketAddr = tokio::net::lookup_host(&relay_addr_str)
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(&relay_addr_str)
         .await
         .map_err(|e| format!("no se pudo resolver relay '{relay_addr_str}': {e}"))?
-        .next()
+        .collect();
+    let relay_addr: SocketAddr = resolved
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .or_else(|| resolved.first().copied())
         .ok_or_else(|| format!("dirección de relay vacía para '{relay_addr_str}'"))?;
 
     let relay = Arc::new(
@@ -774,6 +780,7 @@ fn spawn_host_loops(
     tokio::spawn(async move {
         let mut capture = WindowsDxgiCapture::new();
         let mut tile_encoder = TileEncoder::new();
+        let mut tile_seq: u32 = 1;
 
         while !stop_tx.load(Ordering::SeqCst) {
             let tick_start = std::time::Instant::now();
@@ -803,20 +810,27 @@ fn spawn_host_loops(
 
             match frame_res {
                 Ok(Ok(tiles)) => {
-                    let is_large_burst = tiles.len() > 24;
-                    for (idx, tile_pkt) in tiles.iter().enumerate() {
-                        if let Err(err) = relay_tx.send_opaque(tile_pkt).await {
-                            tracing::warn!(error = %err, "error al enviar tile JPEG por relay");
-                            break;
-                        }
-                        if is_large_burst {
-                            // Ritmo suave en ráfagas grandes (cambio de monitor o 2 monitores)
-                            // para evitar desbordar el buffer UDP del receptor y eliminar cuadros negros.
-                            if idx % 10 == 9 {
-                                tokio::time::sleep(Duration::from_millis(2)).await;
+                    let is_large_burst = tiles.len() > 20;
+                    let mut sent_dgrams: usize = 0;
+                    'tiles_loop: for tile_pkt in &tiles {
+                        let seq = tile_seq;
+                        tile_seq = tile_seq.wrapping_add(1);
+                        let dgrams = split_tile_packet_for_udp(tile_pkt, seq);
+                        for dgram in &dgrams {
+                            if let Err(err) = relay_tx.send_opaque(dgram).await {
+                                tracing::warn!(error = %err, "error al enviar tile JPEG por relay");
+                                break 'tiles_loop;
                             }
-                        } else if idx % 8 == 7 {
-                            tokio::task::yield_now().await;
+                            sent_dgrams += 1;
+                            if is_large_burst {
+                                // Ritmo suave en ráfagas grandes (keyframe inicial o multimonitor)
+                                // para evitar descartes en routers NAT/ISP por Internet.
+                                if sent_dgrams % 12 == 0 {
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                            } else if sent_dgrams % 10 == 0 {
+                                tokio::task::yield_now().await;
+                            }
                         }
                     }
                 }
@@ -1018,6 +1032,8 @@ fn spawn_controller_loop(
     tokio::spawn(async move {
         let mut pending_files: HashMap<Uuid, PendingFile> = HashMap::new();
         let mut jpeg_reassembler = VideoFrameReassembler::new();
+        let mut tile_reassembler = TileChunkReassembler::new();
+        let got_first_frame = Arc::new(AtomicBool::new(false));
 
         if let Ok(req) = encode_tagged_json(
             RELAY_MSG_SESSION_CONTROL,
@@ -1032,25 +1048,32 @@ fn spawn_controller_loop(
             let _ = relay.send_opaque(&kf).await;
         }
 
-        // Segundo intento rápido (450 ms) por si el Host terminó de registrarse en el Relay justo después.
+        // Reintentar solicitud inicial cada 1.2 s hasta recibir la primera imagen (evita deadlocks
+        // en WAN si el anfitrión tarda más en registrarse en el Relay que el controlador).
         let relay_kf_warmup = relay.clone();
         let stop_kf_warmup = stop_flag.clone();
+        let got_frame_warmup = got_first_frame.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            if stop_kf_warmup.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Ok(req) = encode_tagged_json(
-                RELAY_MSG_SESSION_CONTROL,
-                &SessionControlCommand::RequestMonitors,
-            ) {
-                let _ = relay_kf_warmup.send_opaque(&req).await;
-            }
-            if let Ok(kf) = encode_tagged_json(
-                RELAY_MSG_SESSION_CONTROL,
-                &SessionControlCommand::RequestKeyframe,
-            ) {
-                let _ = relay_kf_warmup.send_opaque(&kf).await;
+            for attempt in 0..15u8 {
+                let wait_ms = if attempt == 0 { 450 } else { 1200 };
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                if stop_kf_warmup.load(Ordering::SeqCst)
+                    || got_frame_warmup.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                if let Ok(req) = encode_tagged_json(
+                    RELAY_MSG_SESSION_CONTROL,
+                    &SessionControlCommand::RequestMonitors,
+                ) {
+                    let _ = relay_kf_warmup.send_opaque(&req).await;
+                }
+                if let Ok(kf) = encode_tagged_json(
+                    RELAY_MSG_SESSION_CONTROL,
+                    &SessionControlCommand::RequestKeyframe,
+                ) {
+                    let _ = relay_kf_warmup.send_opaque(&kf).await;
+                }
             }
         });
 
@@ -1061,8 +1084,14 @@ fn spawn_controller_loop(
                         continue;
                     }
                     match packet[0] {
-                        RELAY_MSG_VIDEO_TILE => {
-                            if let Some(tile) = unpack_tile_packet(&packet) {
+                        RELAY_MSG_VIDEO_TILE | RELAY_MSG_VIDEO_TILE_CHUNK => {
+                            let maybe_tile = if packet[0] == RELAY_MSG_VIDEO_TILE {
+                                unpack_tile_packet(&packet)
+                            } else {
+                                tile_reassembler.push_chunk(&packet)
+                            };
+                            if let Some(tile) = maybe_tile {
+                                got_first_frame.store(true, Ordering::SeqCst);
                                 if let Ok(mut st) = video_stats.lock() {
                                     st.chunks_rx += 1;
                                     st.frames_completed += 1;
@@ -1093,6 +1122,7 @@ fn spawn_controller_loop(
                             if let Some((width, height, jpeg_bytes)) =
                                 jpeg_reassembler.push_chunk(&packet)
                             {
+                                got_first_frame.store(true, Ordering::SeqCst);
                                 let jpeg_base64 = BASE64_STANDARD.encode(jpeg_bytes);
                                 let _ = app.emit(
                                     "remote-frame",
