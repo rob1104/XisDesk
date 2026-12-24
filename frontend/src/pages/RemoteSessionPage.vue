@@ -1435,22 +1435,6 @@ function isMyMessage(msg: ChatMessage): boolean {
           <span :class="hasH264Frame ? 'text-positive' : 'text-warning'">
             {{ hasH264Frame ? 'Tiles HD' : 'JPEG' }}
           </span>
-          <q-btn
-            v-if="liveFps > 0 && liveFps < 10 && qualityPreset !== 'low'"
-            unelevated
-            dense
-            no-caps
-            size="xs"
-            color="warning"
-            text-color="dark"
-            icon="speed"
-            label="Optimizar"
-            class="q-ml-xs q-px-xs"
-            @mousedown.stop
-            @click.stop="optimizeForSpeed"
-          >
-            <q-tooltip>Red lenta detectada · Optimizar para velocidad</q-tooltip>
-          </q-btn>
         </span>
       </div>
 
