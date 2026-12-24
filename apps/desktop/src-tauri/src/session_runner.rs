@@ -849,13 +849,13 @@ fn spawn_host_loops(
                             }
                             sent_dgrams += 1;
                             if is_very_large_burst {
-                                // Pacing anti-bufferbloat en keyframes completos para redes WAN lentas.
-                                if sent_dgrams % 10 == 0 {
-                                    tokio::time::sleep(Duration::from_millis(3)).await;
+                                // Pacing ligero anti-bufferbloat en keyframes completos para redes WAN.
+                                if sent_dgrams % 14 == 0 {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
                                 }
                             } else if is_large_burst {
-                                if sent_dgrams % 12 == 0 {
-                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                if sent_dgrams % 16 == 0 {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
                                 }
                             } else if sent_dgrams % 10 == 0 {
                                 tokio::task::yield_now().await;

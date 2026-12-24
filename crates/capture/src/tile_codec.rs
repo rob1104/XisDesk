@@ -195,9 +195,10 @@ impl TileEncoder {
             } else {
                 0
             };
+            let stride_step = coprime_stride(total_tiles);
             for _ in 0..repair_count {
                 let ridx = self.repair_cursor % total_tiles;
-                self.repair_cursor = self.repair_cursor.wrapping_add(1);
+                self.repair_cursor = self.repair_cursor.wrapping_add(stride_step) % total_tiles;
                 let ty = ridx / cols;
                 let tx = ridx % cols;
                 let x0 = (tx as u32) * TILE_SIZE;
@@ -215,6 +216,21 @@ impl TileEncoder {
 
         if dirty_indices.is_empty() {
             return Ok(Vec::new());
+        }
+
+        // Disimular el barrido vertical: cuando cambian muchos bloques o se envía un
+        // frame completo, intercalarlos en patrón tablero de ajedrez del centro hacia afuera
+        // para que la pantalla se refresque de forma uniforme y natural.
+        if dirty_indices.len() > 6 {
+            let cx = cols as isize / 2;
+            let cy = rows as isize / 2;
+            dirty_indices.sort_by_key(|&(tx, ty, ..)| {
+                let parity = (tx + ty) & 1;
+                let dx = tx as isize - cx;
+                let dy = ty as isize - cy;
+                let dist_sq = dx * dx + dy * dy;
+                (parity, dist_sq)
+            });
         }
 
         let mut packets = Vec::with_capacity(dirty_indices.len());
@@ -420,6 +436,33 @@ pub fn pack_tiles_for_ipc(tiles: &[TilePacket]) -> Vec<u8> {
         out.extend_from_slice(&t.jpeg);
     }
     out
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn coprime_stride(total: usize) -> usize {
+    if total <= 2 {
+        return 1;
+    }
+    let mut step = (total * 37) / 100;
+    if step < 3 {
+        step = 3;
+    }
+    while step < total && gcd_usize(step, total) != 1 {
+        step += 1;
+    }
+    if step >= total {
+        1
+    } else {
+        step
+    }
 }
 
 fn encode_rgb_tile_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8, out: &mut Vec<u8>) -> Result<()> {
