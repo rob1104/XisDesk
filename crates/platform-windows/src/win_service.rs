@@ -293,7 +293,7 @@ fn spawn_system_agent_in_session(exe_path: &Path, session_id: u32) -> Option<HAN
         let mut primary_token = HANDLE::default();
         let dup_ok = DuplicateTokenEx(
             proc_token,
-            windows::Win32::Security::TOKEN_ACCESS_RIGHTS(MAXIMUM_ALLOWED),
+            windows::Win32::Security::TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
             None,
             SecurityImpersonation,
             TokenPrimary,
