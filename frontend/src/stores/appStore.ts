@@ -212,13 +212,86 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  async function connectToServer(): Promise<void> {
+  const RECONNECT_DELAYS_MS = [3000, 5000, 10000, 15000, 20000, 30000]
+  const autoReconnecting = ref(false)
+  const reconnectAttempt = ref(0)
+  let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let reconnectInFlight = false
+  let onlineListenerRegistered = false
+
+  function cancelAutoReconnect(): void {
+    if (autoReconnectTimer) {
+      clearTimeout(autoReconnectTimer)
+      autoReconnectTimer = null
+    }
+    autoReconnecting.value = false
+    reconnectAttempt.value = 0
+  }
+
+  function scheduleAutoReconnect(immediate = false): void {
+    if (!isTauriRuntime() || !serverHost.value.trim()) return
+    if (onlineConnected.value) {
+      cancelAutoReconnect()
+      return
+    }
+    if (autoReconnectTimer) {
+      if (!immediate) return
+      clearTimeout(autoReconnectTimer)
+      autoReconnectTimer = null
+    }
+    const idx = Math.min(reconnectAttempt.value, RECONNECT_DELAYS_MS.length - 1)
+    const delayMs = immediate ? 300 : (RECONNECT_DELAYS_MS[idx] ?? 30000)
+    autoReconnecting.value = true
+    autoReconnectTimer = setTimeout(() => {
+      autoReconnectTimer = null
+      void attemptBackgroundReconnect()
+    }, delayMs)
+  }
+
+  async function attemptBackgroundReconnect(): Promise<void> {
+    if (!isTauriRuntime() || onlineConnected.value || reconnectInFlight) return
+    if (!serverHost.value.trim()) return
+    reconnectInFlight = true
+    reconnectAttempt.value += 1
+    try {
+      await connectToServer({ silent: true })
+      if (accountToken.value && savedDevices.value.length === 0) {
+        await refreshSavedDevices().catch(() => {})
+      }
+      void refreshPresence()
+      startPresencePolling()
+    } catch {
+      scheduleAutoReconnect()
+    } finally {
+      reconnectInFlight = false
+    }
+  }
+
+  function handleSignalingDisconnected(): void {
+    onlineConnected.value = false
+    scheduleAutoReconnect()
+  }
+
+  function ensureOnlineListener(): void {
+    if (onlineListenerRegistered || typeof window === 'undefined') return
+    onlineListenerRegistered = true
+    window.addEventListener('online', () => {
+      if (!onlineConnected.value) {
+        scheduleAutoReconnect(true)
+      }
+    })
+  }
+
+  async function connectToServer(options?: { silent?: boolean }): Promise<void> {
     if (!isTauriRuntime()) {
       throw new Error('El runtime nativo Tauri no está activo en esta vista previa.')
     }
     const host = serverHost.value.trim()
     if (!host) {
       throw new Error('Introduce la IP o host del servidor.')
+    }
+    if (!options?.silent) {
+      cancelAutoReconnect()
     }
     serverConnecting.value = true
     serverError.value = null
@@ -227,6 +300,7 @@ export const useAppStore = defineStore('app', () => {
       await registerDeviceOnline(identityUrl.value)
       await connectSignaling(signalingUrl.value)
       onlineConnected.value = true
+      cancelAutoReconnect()
     } catch (err) {
       onlineConnected.value = false
       const msg = err instanceof Error ? err.message : String(err)
@@ -379,7 +453,8 @@ export const useAppStore = defineStore('app', () => {
       }
       await refreshUnattendedStatus()
 
-      // Conectar automáticamente al servidor al iniciar; solo abrir el diálogo si falla.
+      // Conectar automáticamente al servidor al iniciar; si falla, reintentar en segundo plano.
+      ensureOnlineListener()
       try {
         await connectToServer()
         if (accountToken.value) {
@@ -393,6 +468,7 @@ export const useAppStore = defineStore('app', () => {
         void checkUpdates(true)
       } catch {
         serverDialogOpen.value = true
+        scheduleAutoReconnect()
       }
     } catch (err) {
       initError.value = err instanceof Error ? err.message : String(err)
@@ -804,6 +880,8 @@ export const useAppStore = defineStore('app', () => {
     themeMode,
     serverHost,
     onlineConnected,
+    autoReconnecting,
+    reconnectAttempt,
     serverConnecting,
     serverError,
     accountToken,
@@ -839,6 +917,7 @@ export const useAppStore = defineStore('app', () => {
     toggleTheme,
     refreshUnattendedStatus,
     connectToServer,
+    handleSignalingDisconnected,
     login,
     registerAccount,
     logout,

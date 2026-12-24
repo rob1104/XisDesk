@@ -722,7 +722,13 @@ async function handleHostDisconnect(): Promise<void> {
                   :icon="store.onlineConnected ? 'wifi' : 'wifi_off'"
                   class="q-ma-none"
                 >
-                  {{ store.onlineConnected ? 'En línea · Listo' : 'Sin conexión' }}
+                  {{
+                    store.onlineConnected
+                      ? 'En línea · Listo'
+                      : store.autoReconnecting
+                        ? 'Reconectando…'
+                        : 'Sin conexión'
+                  }}
                 </q-chip>
               </div>
 

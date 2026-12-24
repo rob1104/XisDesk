@@ -5,7 +5,7 @@ mod updater;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -168,6 +168,7 @@ pub struct AppState {
     pub history_path: PathBuf,
     pub saved_passwords_path: PathBuf,
     pub signaling_tx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedSender<SignalingMessage>>>,
+    pub signaling_generation: AtomicU64,
     pub active_signaling_host: Mutex<Option<String>>,
     pub sessions: AsyncMutex<HashMap<String, ActiveSession>>,
     pub focused_session_id: Mutex<Option<String>>,
@@ -429,6 +430,10 @@ async fn connect_signaling(
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SignalingMessage>();
     *state.signaling_tx.lock().await = Some(tx);
+    let my_gen = state
+        .signaling_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
 
     let app_loop = app.clone();
     tokio::spawn(async move {
@@ -457,16 +462,23 @@ async fn connect_signaling(
                 }
             }
         }
-        let _ = app_loop.emit(
-            "session-status",
-            SessionStatusEvent {
-                session_id: None,
-                state: "signaling_disconnected".to_string(),
-                role: None,
-                relay_addr: None,
-                detail: Some("conexión de señalización cerrada".to_string()),
-            },
-        );
+        let is_current = app_loop
+            .state::<AppState>()
+            .signaling_generation
+            .load(Ordering::SeqCst)
+            == my_gen;
+        if is_current {
+            let _ = app_loop.emit(
+                "session-status",
+                SessionStatusEvent {
+                    session_id: None,
+                    state: "signaling_disconnected".to_string(),
+                    role: None,
+                    relay_addr: None,
+                    detail: Some("conexión de señalización cerrada".to_string()),
+                },
+            );
+        }
     });
 
     Ok(())
@@ -1625,6 +1637,7 @@ pub fn run() {
                 history_path,
                 saved_passwords_path,
                 signaling_tx: AsyncMutex::new(None),
+                signaling_generation: AtomicU64::new(0),
                 active_signaling_host: Mutex::new(None),
                 sessions: AsyncMutex::new(HashMap::new()),
                 focused_session_id: Mutex::new(None),

@@ -48,6 +48,10 @@ async function closeTab(sessionId: string): Promise<void> {
 onMounted(async () => {
   if (!isTauriRuntime()) return
   unlistenSessionStatus = await listenSessionStatus((ev) => {
+    if (ev.state === 'signaling_disconnected') {
+      store.handleSignalingDisconnected()
+      return
+    }
     if (ev.session_id && ev.state === 'active') {
       const direction = ev.role === 'host' ? 'incoming' : 'outgoing'
       const peerId = ev.role === 'host' ? '' : (store.activeRemoteDeviceId ?? '')
