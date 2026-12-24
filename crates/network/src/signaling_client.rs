@@ -14,18 +14,31 @@ pub struct SignalingClient {
 
 impl SignalingClient {
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let (ws, _) = connect_async(ws_url)
-            .await
-            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
+        let (ws, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), connect_async(ws_url))
+                .await
+                .map_err(|_| {
+                    NetworkError::ConnectFailed(
+                        "tiempo de espera agotado al conectar WebSocket".to_string(),
+                    )
+                })?
+                .map_err(|e| NetworkError::ConnectFailed(e.to_string()))?;
         Ok(Self { ws })
     }
 
     pub async fn send(&mut self, msg: &SignalingMessage) -> Result<()> {
         let raw = serde_json::to_string(msg).map_err(|e| NetworkError::Protocol(e.to_string()))?;
-        self.ws
-            .send(Message::Text(raw.into()))
-            .await
-            .map_err(|e| NetworkError::ConnectFailed(e.to_string()))
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.ws.send(Message::Text(raw.into())),
+        )
+        .await
+        .map_err(|_| {
+            NetworkError::ConnectFailed(
+                "tiempo de espera agotado al enviar por WebSocket".to_string(),
+            )
+        })?
+        .map_err(|e| NetworkError::ConnectFailed(e.to_string()))
     }
 
     pub async fn recv(&mut self) -> Result<Option<SignalingMessage>> {
@@ -53,7 +66,13 @@ impl SignalingClient {
         })
         .await?;
 
-        match self.recv().await? {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), self.recv())
+            .await
+            .map_err(|_| {
+                NetworkError::ConnectFailed(
+                    "tiempo de espera agotado esperando confirmación de presencia".to_string(),
+                )
+            })?? {
             Some(SignalingMessage::PresenceAck { online: true, .. }) => Ok(()),
             Some(other) => Err(NetworkError::Protocol(format!(
                 "respuesta inesperada al registrar presencia: {other:?}"

@@ -438,8 +438,27 @@ async fn connect_signaling(
 
     let app_loop = app.clone();
     tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Saltar el tick inmediato al conectar; el primer Ping sale a los 20 s.
+        heartbeat.tick().await;
+        let mut last_activity = tokio::time::Instant::now();
+
         loop {
             tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_activity.elapsed() >= std::time::Duration::from_secs(55) {
+                        tracing::warn!("señalización sin respuesta (Pong) durante 55 s; forzando reconexión");
+                        break;
+                    }
+                    let ping = SignalingMessage::Ping {
+                        timestamp_unix: Utc::now().timestamp(),
+                    };
+                    if let Err(err) = ws.send(&ping).await {
+                        tracing::warn!(error = %err, "error enviando Ping de keepalive por señalización");
+                        break;
+                    }
+                }
                 outgoing = rx.recv() => {
                     match outgoing {
                         Some(msg) => {
@@ -453,7 +472,10 @@ async fn connect_signaling(
                 }
                 incoming = ws.recv() => {
                     match incoming {
-                        Ok(Some(msg)) => handle_signaling_event(&app_loop, msg).await,
+                        Ok(Some(msg)) => {
+                            last_activity = tokio::time::Instant::now();
+                            handle_signaling_event(&app_loop, msg).await;
+                        }
                         Ok(None) => break,
                         Err(err) => {
                             tracing::warn!(error = %err, "error recibiendo de señalización");
