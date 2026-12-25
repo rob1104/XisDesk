@@ -65,15 +65,7 @@ onMounted(async () => {
         ev.detail || 'El cliente remoto se desconectó y finalizó la sesión.'
       hostDisconnectTime.value = new Date().toLocaleTimeString()
       hostDisconnectDialogOpen.value = true
-      void flashTaskbar(true)
-      try {
-        const win = getCurrentWindow()
-        void win.unminimize()
-        void win.show()
-        void win.setFocus()
-      } catch {
-        // ignorar si no es posible enfocar ventana
-      }
+      void flashTaskbar(false)
       return
     }
     if (ev.session_id && ev.state === 'closed') {
