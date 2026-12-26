@@ -443,6 +443,7 @@ async fn connect_signaling(
         // Saltar el tick inmediato al conectar; el primer Ping sale a los 20 s.
         heartbeat.tick().await;
         let mut last_activity = tokio::time::Instant::now();
+        let mut tick_count: u64 = 0;
 
         loop {
             tokio::select! {
@@ -451,11 +452,21 @@ async fn connect_signaling(
                         tracing::warn!("señalización sin respuesta (Pong) durante 55 s; forzando reconexión");
                         break;
                     }
-                    let ping = SignalingMessage::Ping {
-                        timestamp_unix: Utc::now().timestamp(),
+                    tick_count = tick_count.wrapping_add(1);
+                    let keepalive = if tick_count % 3 == 0 {
+                        SignalingMessage::PresenceRegister {
+                            device_id: device_id.clone(),
+                            public_key_hex: pubkey_hex.clone(),
+                            protocol_major: PROTOCOL_MAJOR,
+                            protocol_minor: PROTOCOL_MINOR,
+                        }
+                    } else {
+                        SignalingMessage::Ping {
+                            timestamp_unix: Utc::now().timestamp(),
+                        }
                     };
-                    if let Err(err) = ws.send(&ping).await {
-                        tracing::warn!(error = %err, "error enviando Ping de keepalive por señalización");
+                    if let Err(err) = ws.send(&keepalive).await {
+                        tracing::warn!(error = %err, "error enviando keepalive por señalización");
                         break;
                     }
                 }

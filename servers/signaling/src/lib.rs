@@ -1,6 +1,7 @@
 //! Servidor de presencia y señalización WebSocket de XisDesk (`servers/signaling`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -21,6 +22,11 @@ const MAX_CLOCK_SKEW_SECS: i64 = 60;
 
 type Tx = mpsc::UnboundedSender<SignalingMessage>;
 
+struct PeerEntry {
+    conn_id: u64,
+    tx: Tx,
+}
+
 #[derive(Debug, Deserialize)]
 struct PresenceCheckRequest {
     device_ids: Vec<String>,
@@ -38,7 +44,8 @@ struct PendingSession {
 }
 
 pub struct SignalingState {
-    peers: RwLock<HashMap<String, Tx>>,
+    peers: RwLock<HashMap<String, PeerEntry>>,
+    next_conn_id: AtomicU64,
     pending: RwLock<HashMap<Uuid, PendingSession>>,
     replay_guard: RwLock<ReplayGuard>,
     ticket_issuer: DeviceKeypair,
@@ -49,11 +56,16 @@ impl SignalingState {
     pub fn new(ticket_issuer: DeviceKeypair, relay_addr: String) -> Arc<Self> {
         Arc::new(Self {
             peers: RwLock::new(HashMap::new()),
+            next_conn_id: AtomicU64::new(1),
             pending: RwLock::new(HashMap::new()),
             replay_guard: RwLock::new(ReplayGuard::new(MAX_CLOCK_SKEW_SECS)),
             ticket_issuer,
             relay_addr,
         })
+    }
+
+    pub fn next_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn issuer_pubkey_hex(&self) -> String {
@@ -115,6 +127,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SignalingState>) {
         }
     });
 
+    let conn_id = state.next_conn_id();
     let mut current_device_id: Option<String> = None;
 
     while let Some(Ok(frame)) = ws_receiver.next().await {
@@ -130,12 +143,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<SignalingState>) {
             continue;
         };
 
-        process_message(msg, &tx, &mut current_device_id, &state).await;
+        process_message(msg, conn_id, &tx, &mut current_device_id, &state).await;
     }
 
     if let Some(device_id) = current_device_id {
-        state.peers.write().await.remove(&device_id);
-        tracing::info!(device_id = %device_id, "dispositivo desconectado de señalización");
+        let mut peers = state.peers.write().await;
+        let is_current = peers
+            .get(&device_id)
+            .map(|entry| entry.conn_id == conn_id)
+            .unwrap_or(false);
+        if is_current {
+            peers.remove(&device_id);
+            tracing::info!(device_id = %device_id, conn_id, "dispositivo desconectado de señalización");
+        } else {
+            tracing::info!(
+                device_id = %device_id,
+                conn_id,
+                "conexión anterior cerrada (dispositivo sigue en línea con nueva conexión)"
+            );
+        }
     }
 
     writer.abort();
@@ -143,6 +169,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SignalingState>) {
 
 async fn process_message(
     msg: SignalingMessage,
+    conn_id: u64,
     tx: &Tx,
     current_device_id: &mut Option<String>,
     state: &Arc<SignalingState>,
@@ -162,13 +189,15 @@ async fn process_message(
                 });
                 return;
             }
-            state
-                .peers
-                .write()
-                .await
-                .insert(device_id.clone(), tx.clone());
+            state.peers.write().await.insert(
+                device_id.clone(),
+                PeerEntry {
+                    conn_id,
+                    tx: tx.clone(),
+                },
+            );
             *current_device_id = Some(device_id.clone());
-            tracing::info!(device_id = %device_id, "dispositivo en línea");
+            tracing::info!(device_id = %device_id, conn_id, "dispositivo en línea");
             let _ = tx.send(SignalingMessage::PresenceAck {
                 device_id,
                 online: true,
@@ -209,7 +238,12 @@ async fn process_message(
                 return;
             }
 
-            let target_tx = state.peers.read().await.get(&target_device_id).cloned();
+            let target_tx = state
+                .peers
+                .read()
+                .await
+                .get(&target_device_id)
+                .map(|e| e.tx.clone());
             let Some(host_tx) = target_tx else {
                 let _ = tx.send(SignalingMessage::SessionReject {
                     session_id,
@@ -248,8 +282,8 @@ async fn process_message(
                 .get(&session_id)
                 .map(|s| s.controller_device_id.clone());
             if let Some(ctrl_id) = controller_id {
-                if let Some(ctrl_tx) = state.peers.read().await.get(&ctrl_id) {
-                    let _ = ctrl_tx.send(SignalingMessage::SessionAuthRequired {
+                if let Some(ctrl) = state.peers.read().await.get(&ctrl_id) {
+                    let _ = ctrl.tx.send(SignalingMessage::SessionAuthRequired {
                         session_id,
                         host_device_id,
                     });
@@ -297,8 +331,8 @@ async fn process_message(
             };
 
             let peers = state.peers.read().await;
-            if let Some(ctrl_tx) = peers.get(&session.controller_device_id) {
-                let _ = ctrl_tx.send(SignalingMessage::SessionReady {
+            if let Some(ctrl) = peers.get(&session.controller_device_id) {
+                let _ = ctrl.tx.send(SignalingMessage::SessionReady {
                     session_id,
                     peer_candidates: host_candidates,
                     relay_addr: state.relay_addr.clone(),
@@ -306,8 +340,8 @@ async fn process_message(
                     role: PeerRole::Controller,
                 });
             }
-            if let Some(host_tx) = peers.get(&session.host_device_id) {
-                let _ = host_tx.send(SignalingMessage::SessionReady {
+            if let Some(host) = peers.get(&session.host_device_id) {
+                let _ = host.tx.send(SignalingMessage::SessionReady {
                     session_id,
                     peer_candidates: session.controller_candidates,
                     relay_addr: state.relay_addr.clone(),
@@ -318,12 +352,27 @@ async fn process_message(
         }
         SignalingMessage::SessionReject { session_id, reason } => {
             if let Some(session) = state.pending.write().await.remove(&session_id) {
-                if let Some(ctrl_tx) = state.peers.read().await.get(&session.controller_device_id) {
-                    let _ = ctrl_tx.send(SignalingMessage::SessionReject { session_id, reason });
+                if let Some(ctrl) = state.peers.read().await.get(&session.controller_device_id) {
+                    let _ = ctrl
+                        .tx
+                        .send(SignalingMessage::SessionReject { session_id, reason });
                 }
             }
         }
         SignalingMessage::Ping { timestamp_unix } => {
+            // Auto-sanar presencia si el dispositivo sigue activo y por cualquier motivo no figura en el mapa.
+            if let Some(device_id) = current_device_id.as_ref() {
+                let missing = !state.peers.read().await.contains_key(device_id);
+                if missing {
+                    state.peers.write().await.insert(
+                        device_id.clone(),
+                        PeerEntry {
+                            conn_id,
+                            tx: tx.clone(),
+                        },
+                    );
+                }
+            }
             let _ = tx.send(SignalingMessage::Pong { timestamp_unix });
         }
         _ => {}
@@ -350,6 +399,7 @@ mod tests {
                 protocol_major: 1,
                 protocol_minor: 0,
             },
+            state.next_conn_id(),
             &ctrl_tx,
             &mut ctrl_id,
             &state,
@@ -362,6 +412,7 @@ mod tests {
                 protocol_major: 1,
                 protocol_minor: 0,
             },
+            state.next_conn_id(),
             &host_tx,
             &mut host_id,
             &state,
@@ -385,6 +436,7 @@ mod tests {
                 protocol_minor: 0,
                 password: None,
             },
+            1,
             &ctrl_tx,
             &mut ctrl_id,
             &state,
@@ -402,6 +454,7 @@ mod tests {
                 host_device_id: "222222222".to_string(),
                 host_candidates: vec![],
             },
+            2,
             &host_tx,
             &mut host_id,
             &state,
@@ -427,5 +480,75 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_socket_and_ping_self_heal() {
+        let state = SignalingState::new(DeviceKeypair::generate(), "127.0.0.1:4433".to_string());
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let mut id1 = None;
+        let mut id2 = None;
+        let c1 = state.next_conn_id();
+        let c2 = state.next_conn_id();
+
+        process_message(
+            SignalingMessage::PresenceRegister {
+                device_id: "333333333".to_string(),
+                public_key_hex: "cc".repeat(32),
+                protocol_major: 1,
+                protocol_minor: 0,
+            },
+            c1,
+            &tx1,
+            &mut id1,
+            &state,
+        )
+        .await;
+        process_message(
+            SignalingMessage::PresenceRegister {
+                device_id: "333333333".to_string(),
+                public_key_hex: "cc".repeat(32),
+                protocol_major: 1,
+                protocol_minor: 0,
+            },
+            c2,
+            &tx2,
+            &mut id2,
+            &state,
+        )
+        .await;
+
+        // Simular cierre tardío de la conexión vieja c1: NO debe expulsar a c2.
+        {
+            let mut peers = state.peers.write().await;
+            if peers
+                .get("333333333")
+                .map(|e| e.conn_id == c1)
+                .unwrap_or(false)
+            {
+                peers.remove("333333333");
+            }
+        }
+        assert!(state.peers.read().await.contains_key("333333333"));
+
+        // Simular ausencia en el mapa: un Ping debe auto-sanar el registro.
+        state.peers.write().await.remove("333333333");
+        let _ = rx2.recv().await;
+        process_message(
+            SignalingMessage::Ping {
+                timestamp_unix: Utc::now().timestamp(),
+            },
+            c2,
+            &tx2,
+            &mut id2,
+            &state,
+        )
+        .await;
+        assert!(state.peers.read().await.contains_key("333333333"));
+        assert!(matches!(
+            rx2.recv().await,
+            Some(SignalingMessage::Pong { .. })
+        ));
     }
 }
