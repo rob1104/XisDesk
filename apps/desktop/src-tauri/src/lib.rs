@@ -1197,29 +1197,30 @@ fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "XisDesk";
 
-    // Limpiar la entrada clásica HKCU\Run porque Windows bloquea apps con requireAdministrator allí.
-    let _ = std::process::Command::new("reg")
-        .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+    // Como XisDesk ahora inicia como `asInvoker` (la elevación UAC la provee XisDeskService),
+    // HKCU\Run funciona sin pedir privilegios ni fallar con acceso denegado.
+    // Además, intentamos limpiar cualquier tarea programada antigua para evitar doble arranque.
+    let _ = std::process::Command::new("schtasks")
+        .args(["/Delete", "/TN", VALUE_NAME, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("no se pudo obtener exe: {e}"))?;
-        let task_cmd = format!("\"{}\" --minimized", exe.display());
-        let status = std::process::Command::new("schtasks")
+        let value = format!("\"{}\" --minimized", exe.display());
+        let status = std::process::Command::new("reg")
             .args([
-                "/Create", "/TN", VALUE_NAME, "/TR", &task_cmd, "/SC", "ONLOGON", "/RL", "HIGHEST",
-                "/F",
+                "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &value, "/f",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
-            .map_err(|e| format!("no se pudo ejecutar schtasks.exe: {e}"))?;
+            .map_err(|e| format!("no se pudo ejecutar reg.exe: {e}"))?;
         if !status.success() {
-            return Err("Windows rechazó registrar el inicio automático elevado".to_string());
+            return Err("Windows rechazó registrar el inicio automático".to_string());
         }
     } else {
-        let _ = std::process::Command::new("schtasks")
-            .args(["/Delete", "/TN", VALUE_NAME, "/F"])
+        let _ = std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
