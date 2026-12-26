@@ -105,6 +105,14 @@ pub fn uninstall_service() -> Result<(), String> {
     Err("El servicio elevado solo está disponible en Windows".to_string())
 }
 
+pub fn launch_exe_elevated(
+    _exe_path: &std::path::Path,
+    _args: &str,
+    _show_window: bool,
+) -> Result<(), String> {
+    Err("La elevación solo está disponible en Windows".to_string())
+}
+
 pub fn launch_service_admin_action(
     _exe_path: &std::path::Path,
     _uninstall: bool,

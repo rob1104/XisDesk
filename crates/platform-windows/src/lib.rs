@@ -14,10 +14,10 @@ mod non_windows;
 #[cfg(not(windows))]
 pub use non_windows::{
     get_clipboard_files, get_clipboard_sequence_number, install_service, is_process_elevated,
-    is_service_installed, is_service_running, launch_service_admin_action, run_service_dispatcher,
-    set_clipboard_files, set_system_hotkey_grab_enabled, start_system_hotkey_hook,
-    switch_thread_to_input_desktop, uninstall_service, WindowsDxgiCapture, WindowsSendInput,
-    SERVICE_NAME,
+    is_service_installed, is_service_running, launch_exe_elevated, launch_service_admin_action,
+    run_service_dispatcher, set_clipboard_files, set_system_hotkey_grab_enabled,
+    start_system_hotkey_hook, switch_thread_to_input_desktop, uninstall_service,
+    WindowsDxgiCapture, WindowsSendInput, SERVICE_NAME,
 };
 
 #[cfg(windows)]
@@ -41,8 +41,8 @@ pub use win_keyhook::{set_system_hotkey_grab_enabled, start_system_hotkey_hook};
 #[cfg(windows)]
 pub use win_service::{
     install_service, is_process_elevated, is_service_installed, is_service_running,
-    launch_service_admin_action, run_service_dispatcher, switch_thread_to_input_desktop,
-    uninstall_service, SERVICE_NAME,
+    launch_exe_elevated, launch_service_admin_action, run_service_dispatcher,
+    switch_thread_to_input_desktop, uninstall_service, SERVICE_NAME,
 };
 
 #[cfg(all(test, not(windows)))]

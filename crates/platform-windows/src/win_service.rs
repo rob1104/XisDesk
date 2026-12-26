@@ -210,15 +210,17 @@ pub fn uninstall_service() -> Result<(), String> {
     Ok(())
 }
 
-/// Lanza `--install-service` o `--uninstall-service` pidiendo UAC una sola vez vía `ShellExecuteW`.
-pub fn launch_service_admin_action(exe_path: &Path, uninstall: bool) -> Result<(), String> {
+/// Lanza un ejecutable con elevación (`runas`) vía `ShellExecuteW`.
+/// Útil para iniciar el instalador NSIS `perMachine` desde la interfaz `asInvoker` sin error 740.
+pub fn launch_exe_elevated(exe_path: &Path, args: &str, show_window: bool) -> Result<(), String> {
     let verb = to_wide_null("runas");
     let file = to_wide_null(&exe_path.to_string_lossy());
-    let params = to_wide_null(if uninstall {
-        "--uninstall-service"
+    let params = to_wide_null(args);
+    let show = if show_window {
+        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL
     } else {
-        "--install-service"
-    });
+        SW_HIDE
+    };
     let res = unsafe {
         ShellExecuteW(
             None,
@@ -226,15 +228,23 @@ pub fn launch_service_admin_action(exe_path: &Path, uninstall: bool) -> Result<(
             PCWSTR(file.as_ptr()),
             PCWSTR(params.as_ptr()),
             None,
-            SW_HIDE,
+            show,
         )
     };
     if (res.0 as isize) <= 32 {
-        return Err(
-            "El usuario canceló o Windows bloqueó la elevación para el servicio".to_string(),
-        );
+        return Err("El usuario canceló o Windows bloqueó la elevación".to_string());
     }
     Ok(())
+}
+
+/// Lanza `--install-service` o `--uninstall-service` pidiendo UAC una sola vez vía `ShellExecuteW`.
+pub fn launch_service_admin_action(exe_path: &Path, uninstall: bool) -> Result<(), String> {
+    let arg = if uninstall {
+        "--uninstall-service"
+    } else {
+        "--install-service"
+    };
+    launch_exe_elevated(exe_path, arg, false)
 }
 
 fn report_status(current_state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE) {

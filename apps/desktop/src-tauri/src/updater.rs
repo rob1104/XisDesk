@@ -143,8 +143,9 @@ fn replace_portable_in_place(app: &AppHandle, bytes: &[u8]) -> Result<(), String
         let _ = std::fs::remove_file(&new_exe);
     }
 
-    std::fs::write(&new_exe, bytes)
-        .map_err(|e| format!("no se pudo escribir el nuevo ejecutable en la carpeta portable: {e}"))?;
+    std::fs::write(&new_exe, bytes).map_err(|e| {
+        format!("no se pudo escribir el nuevo ejecutable en la carpeta portable: {e}")
+    })?;
 
     if let Err(e) = std::fs::rename(&current_exe, &old_exe) {
         let _ = std::fs::remove_file(&new_exe);
@@ -171,7 +172,9 @@ fn replace_portable_in_place(app: &AppHandle, bytes: &[u8]) -> Result<(), String
             let _ = std::fs::rename(&current_exe, &new_exe);
             let _ = std::fs::rename(&old_exe, &current_exe);
             let _ = std::fs::remove_file(&new_exe);
-            Err(format!("no se pudo reiniciar el ejecutable actualizado: {e}"))
+            Err(format!(
+                "no se pudo reiniciar el ejecutable actualizado: {e}"
+            ))
         }
     }
 }
@@ -222,14 +225,19 @@ pub async fn install_update_impl(
             }
         }
 
-        // Instalador NSIS o respaldo si la carpeta portable es de solo lectura: guardar en Descargas.
-        let updates_dir = app
-            .path()
-            .download_dir()
-            .or_else(|_| app.path().app_local_data_dir())
-            .unwrap_or_else(|_| std::env::temp_dir());
+        // Instalador NSIS: guardar en TEMP (sin ensuciar Descargas) y lanzar elevado con /P /R
+        // (modo pasivo sin preguntar por desinstalar + relanzar automáticamente al terminar).
+        // Para respaldo portable (si la carpeta es de solo lectura), guardar en Descargas.
+        let updates_dir = if is_portable {
+            app.path()
+                .download_dir()
+                .or_else(|_| app.path().app_local_data_dir())
+                .unwrap_or_else(|_| std::env::temp_dir())
+        } else {
+            std::env::temp_dir()
+        };
         std::fs::create_dir_all(&updates_dir)
-            .map_err(|e| format!("no se pudo acceder a la carpeta de Descargas: {e}"))?;
+            .map_err(|e| format!("no se pudo acceder a la carpeta temporal: {e}"))?;
 
         let target_exe = if is_portable {
             updates_dir.join(format!("XisDesk-{safe_ver}.exe"))
@@ -238,18 +246,42 @@ pub async fn install_update_impl(
         };
 
         std::fs::write(&target_exe, &bytes)
-            .map_err(|e| format!("no se pudo guardar la actualización en Descargas: {e}"))?;
+            .map_err(|e| format!("no se pudo guardar la actualización: {e}"))?;
 
-        // Ejecutar el nuevo binario/instalador directamente; si el sistema lo bloquea, abrir la carpeta.
-        // Para el instalador NSIS (!is_portable), usar /P (modo pasivo sin preguntar por desinstalar)
-        // y /R (relanzar XisDesk automáticamente al terminar).
-        let mut cmd = std::process::Command::new(&target_exe);
-        if is_portable {
-            cmd.arg("--updated");
-        } else {
-            cmd.args(["/P", "/R"]);
+        if !is_portable {
+            match xisdesk_platform_windows::launch_exe_elevated(&target_exe, "/P /R", true) {
+                Ok(()) => {
+                    app.exit(0);
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Respaldo: copiar a Descargas y seleccionar en el Explorador si el usuario canceló UAC.
+                    let dl_dir = app
+                        .path()
+                        .download_dir()
+                        .unwrap_or_else(|_| updates_dir.clone());
+                    let fallback = dl_dir.join(format!("XisDesk-Setup-{safe_ver}.exe"));
+                    let _ = std::fs::copy(&target_exe, &fallback);
+                    let show_path = if fallback.exists() {
+                        &fallback
+                    } else {
+                        &target_exe
+                    };
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", show_path.display()))
+                        .spawn();
+                    return Err(format!(
+                        "Actualización lista en {} (ejecútala manualmente si cancelaste el permiso de Windows).",
+                        show_path.display()
+                    ));
+                }
+            }
         }
-        match cmd.spawn() {
+
+        match std::process::Command::new(&target_exe)
+            .arg("--updated")
+            .spawn()
+        {
             Ok(_) => {
                 app.exit(0);
                 Ok(())
